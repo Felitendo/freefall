@@ -175,7 +175,17 @@ impl Source for DbusSource {
         let names: HashMap<String, i32> = actions
             .iter()
             .enumerate()
-            .map(|(i, a)| (a.0.to_lowercase(), i as i32))
+            .map(|(i, a)| {
+                let i = i as i32;
+                // GetActions returns the names translated to the user's
+                // language; GetName has the untranslated one PRESS_ACTIONS uses.
+                let name = self
+                    .call::<_, String>(&o.bus, &o.path, ACTION, "GetName", &(i,))
+                    .ok()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| a.0.clone());
+                (name.to_lowercase(), i)
+            })
             .collect();
         // Only a known press-like action: the first action of an unknown
         // element could do anything (delete, expand, open a menu).

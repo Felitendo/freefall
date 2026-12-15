@@ -309,6 +309,25 @@ pub trait FrameSource {
     fn latest(&self) -> Option<RawFrame>;
 }
 
+/// How long the compositor may take to deliver the first frame.
+pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Wait until a stream delivered a frame. The session measures the display
+/// right after it starts, and a window stream has no size before that.
+pub fn wait_for_frame(frames: &dyn FrameSource, timeout: Duration) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    while frames.latest().is_none() {
+        if start.elapsed() >= timeout {
+            return Err(format!(
+                "the compositor sent no frame within {} s (is the window minimized?)",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 /// Capture over a portal stream.
 pub struct PortalCapture {
     session: Rc<PortalSession>,
