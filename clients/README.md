@@ -52,7 +52,8 @@ picks a signed-in Claude Code or Codex CLI when there is one. "Whole desktop"
 uses the RemoteDesktop portal after the user allowed it twice: in the window
 and in the desktop's own dialog. While a task runs, touching the mouse or the
 keyboard takes over; that needs read access to `/dev/input` (the `input`
-group). Without it the stop keys remain.
+group). Without it the stop keys remain. The user can switch that off; Esc
+twice and the stop keys stay.
 
 Talking is hands-free: the talk keys (Ctrl+Alt+Space) switch the conversation
 on and off. While it is on, the microphone stays open and the status bar says

@@ -37,6 +37,8 @@ pub struct Settings {
     pub drive_consent: bool,
     /// Full access: no questions before risky actions.
     pub never_ask: bool,
+    /// The user's mouse and keyboard interrupt a running task.
+    pub takeover: bool,
     /// The app has a stop shortcut the desktop bound to real keys.
     pub stop_shortcut: bool,
 }
@@ -228,6 +230,11 @@ impl Worker {
             Cmd::Settings(s) => {
                 // A session is made for one set of settings. Never swap it
                 // under a running task: the next request opens a new one.
+                // Only who may interrupt changes at once: the brain has no part in it.
+                if let Some(l) = self.live.as_mut() {
+                    l.client.cfg.takeover = s.takeover;
+                    l.settings.takeover = s.takeover;
+                }
                 self.settings = Some(s);
                 if self.live.as_ref().is_some_and(|l| !l.busy()) && self.outdated() {
                     self.close();
@@ -415,6 +422,7 @@ impl Worker {
         cfg.drive_consent = s.drive_consent;
         cfg.confirm = ConfirmPolicy::Ask;
         cfg.never_ask = s.never_ask;
+        cfg.takeover = s.takeover;
         if let (Some(app), Some(binding)) = (private, real.target) {
             cfg.scope = CaptureScope::Private {
                 display: 1,

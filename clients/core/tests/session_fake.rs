@@ -374,6 +374,24 @@ fn escape_twice_releases_what_the_agent_holds() {
 }
 
 #[test]
+fn without_takeover_only_esc_twice_stops() {
+    let (mut c, mut brain, h) = drive_session();
+    c.cfg.takeover = false;
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "hold control")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    let click = UserEvent {
+        kind: UserEventKind::MouseDown,
+        tag: 0,
+        t: 0.5,
+    };
+    assert_eq!(c.on_user_event(click).unwrap(), Decision::Ignore);
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert_eq!(h.held.borrow().names(), ["control"]);
+    assert_eq!(c.on_user_event(esc(1.3)).unwrap(), Decision::KillAll);
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
 fn a_stop_mid_drag_lets_go_where_the_button_went_down() {
     // Esc twice, a takeover or exit while the agent drags: letting go over
     // whatever the pointer was dragged onto would fire it.

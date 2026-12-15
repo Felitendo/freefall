@@ -259,6 +259,8 @@ fn chat(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let blocked = ui.cfg.effective_mode() != ui.cfg.mode;
     let about = if blocked {
         t("The demo only shows a preview. Pick a model to let it act.")
+    } else if now == (Mode::Drive, false) && !ui.cfg.takeover {
+        t("Uses your mouse and keyboard. Esc twice stops it.")
     } else {
         mode_text(now).1
     };
@@ -898,15 +900,19 @@ fn shortcuts_note(p: Paint) -> El {
 }
 
 fn control(ui: &Ui, p: Paint) -> El {
-    let stop = if ui.takeover {
-        t("Press Esc twice, move the mouse or type: Freefall lets go at once.")
+    let title = t("Take over any time");
+    let takeover = if ui.takeover {
+        let about = if ui.cfg.takeover {
+            t("Press Esc twice, move the mouse or type: Freefall lets go at once.")
+        } else {
+            t("Your mouse and keyboard do not interrupt it. Esc twice and the stop keys still stop it.")
+        };
+        toggle_row(p, "takeover", title, about, ui.cfg.takeover, Ui::toggle_takeover)
     } else {
-        t("Off: your user is not in the “input” group. The stop keys still work.")
+        let about = t("Off: your user is not in the “input” group. The stop keys still work.");
+        let state = text(t("Off")).key("state").font(p.k.ty.ui).color(p.muted());
+        setting_row(p, "takeover", title, Some(about), state)
     };
-    let state = text(if ui.takeover { t("On") } else { t("Off") })
-        .key("state")
-        .font(p.k.ty.ui)
-        .color(p.muted());
     page("control")
         .child(section(
             p,
@@ -929,7 +935,7 @@ fn control(ui: &Ui, p: Paint) -> El {
             "stop",
             t("Stopping"),
             vec![
-                setting_row(p, "takeover", t("Take over any time"), Some(stop), state),
+                takeover,
                 shortcut(p, "stop-keys", t("Stop keys"), t("Work from every app."), &ui.keys.stop),
                 shortcuts_note(p),
             ],

@@ -158,6 +158,10 @@ const SCENES: &[Scene] = &[
         s.download = Some(("parakeet:v3".into(), 0.42));
     }),
     ("control", |s| s.pane = Pane::Control),
+    ("no-takeover", |s| {
+        s.pane = Pane::Control;
+        s.cfg.takeover = false;
+    }),
     ("memory", |s| {
         s.pane = Pane::Memory;
         s.memory = Some(brain::Memory {

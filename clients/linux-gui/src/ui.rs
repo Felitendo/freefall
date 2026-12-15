@@ -306,6 +306,7 @@ impl Ui {
                 app: self.app.clone(),
                 drive_consent: self.cfg.drive_consent,
                 never_ask: self.cfg.never_asks(),
+                takeover: self.cfg.takeover,
                 stop_shortcut: self.keys.stop.is_some(),
             }));
         }
@@ -487,6 +488,12 @@ impl Ui {
 
     pub fn forget_all(&mut self) {
         self.background(|| brain::memory(&["clear"]), |s, m| s.memory = m.or(s.memory.take()));
+    }
+
+    pub fn toggle_takeover(&mut self) {
+        self.cfg.takeover = !self.cfg.takeover;
+        self.save();
+        self.send_settings();
     }
 
     pub fn toggle_learning(&mut self) {

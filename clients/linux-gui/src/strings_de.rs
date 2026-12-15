@@ -213,7 +213,6 @@ pub const STRINGS: &[(&str, &str)] = &[
         "Off: your user is not in the “input” group. The stop keys still work.",
         "Aus: Dein Benutzer ist nicht in der Gruppe „input“. Die Stopp-Tasten gehen trotzdem.",
     ),
-    ("On", "An"),
     ("On this computer", "Auf diesem Computer"),
     ("One app", "Eine App"),
     (
@@ -271,6 +270,14 @@ pub const STRINGS: &[(&str, &str)] = &[
     ),
     ("Stop keys", "Stopp-Tasten"),
     ("Stopped", "Gestoppt"),
+    (
+        "Your mouse and keyboard do not interrupt it. Esc twice and the stop keys still stop it.",
+        "Maus und Tastatur unterbrechen Freefall nicht. Zweimal Esc und die Stopp-Tasten halten es weiterhin an.",
+    ),
+    (
+        "Uses your mouse and keyboard. Esc twice stops it.",
+        "Benutzt deine Maus und Tastatur. Zweimal Esc stoppt es.",
+    ),
     ("Stopping", "Anhalten"),
     ("Take over any time", "Jederzeit übernehmen"),
     ("Talk", "Sprechen"),

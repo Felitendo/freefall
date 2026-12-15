@@ -110,6 +110,8 @@ pub struct Config {
     pub speech: String,
     /// ISO 639-1, "" to detect it.
     pub language: String,
+    /// Moving the mouse or typing interrupts a running task.
+    pub takeover: bool,
     /// Learn: keep facts about the user for later tasks.
     pub learn: bool,
     /// How much louder the microphone is made, in dB.
@@ -126,6 +128,7 @@ impl Default for Config {
             full_access: false,
             speech: SPEECH[0].0.into(),
             language: crate::i18n::locale_language(),
+            takeover: true,
             learn: true,
             mic_boost: 0.0,
         }

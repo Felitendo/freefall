@@ -31,6 +31,9 @@ pub struct ClientConfig {
     /// Full access: the brain asks nothing before risky actions. Its deny
     /// rules and the user's stop stay.
     pub never_ask: bool,
+    /// Moving the mouse or typing interrupts the agent. Esc twice stops it
+    /// either way.
+    pub takeover: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -45,6 +48,7 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             never_ask: false,
+            takeover: true,
             platform: platform_of(client_name).map(str::to_string),
         }
     }
@@ -733,10 +737,11 @@ impl<T: Transport> Client<T> {
     ///
     /// Takeover follows the macOS client: it applies while commands are in
     /// flight or the agent holds a key or button, and not in background or
-    /// guide mode (the user keeps working elsewhere there). Esc twice applies
-    /// in every mode. Both let go of whatever the agent holds.
+    /// guide mode (the user keeps working elsewhere there), and not when the
+    /// user switched it off. Esc twice applies in every mode. Both let go of
+    /// whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
+        let interrupts = self.cfg.takeover && !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let answering = !self.open_confirms().is_empty() || self.answered.is_some_and(|t| t.elapsed() < AFTER_ANSWER);
         let busy =
             interrupts && !answering && (self.acting || !self.in_flight.is_empty() || !self.b.input.held().is_empty());
