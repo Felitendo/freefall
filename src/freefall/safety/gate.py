@@ -378,8 +378,10 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        allow_enter: bool = False,
     ):
         self.fast_path = fast_path
+        self.allow_enter = allow_enter
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -433,7 +435,7 @@ class SafetyGate:
                 self.platform == "windows" and WINDOWS_DENY_TEXT.search(text)
             ):
                 return Verdict("deny", "dangerous shell text")
-            if has_line_break(text):
+            if has_line_break(text) and not self.allow_enter:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
             mods = self.held_keys(held) & CHORD_MODIFIERS
@@ -518,6 +520,11 @@ class SafetyGate:
             return False  # unnamed, or in a dialog: the screen decides
         names = element_names(el)
         return bool(names) and all(fast_name_ok(n) for n in names)
+
+    def plain_enter(self, cmd: Command, held: Iterable[str] = ()) -> bool:
+        """`press return` the user allowed for good: Return alone, no modifier
+        and no mouse button with it."""
+        return self.allow_enter and self.keys_down(cmd, held) == {"return"} and not self.mouse_held(held)
 
     def fast_allow(self, cmd: Command, held: Iterable[str] = ()) -> str | None:
         """First tier: why this command needs no decider call, or None. Only
@@ -608,12 +615,16 @@ class SafetyGate:
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd, held):
+            if self.plain_enter(cmd, held):
+                # `fast`: a key that goes down in the meantime makes it ask.
+                return Verdict("allow", "Return is always allowed", None, 0.0, "fast path", fast=True)
             why = self.fast_allow(cmd, held)
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
-            if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
+            unknown = presses_focus(cmd) and not command_element(cmd) and not targets and not under
+            if not floor and unknown and not (self.allow_enter and cmd.verb in TEXT_VERBS):
                 floor = "the focused element is unknown"
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it

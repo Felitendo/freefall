@@ -66,6 +66,8 @@ pub fn log_path() -> PathBuf {
 fn arguments(c: &Config, port: u16) -> Vec<String> {
     let mut a: Vec<String> = ["serve", "--host", "127.0.0.1", "--port"].map(String::from).into();
     a.push(port.to_string());
+    // The window talks hands-free, and Return needs no question.
+    a.extend(["--conversation", "--allow-enter"].map(String::from));
     a.push(format!("--provider={}:{}", c.provider().vendor, c.model().trim()));
     if c.demo() {
         a.push("--decider=local".into());
@@ -313,6 +315,8 @@ mod tests {
                 "127.0.0.1",
                 "--port",
                 "5",
+                "--conversation",
+                "--allow-enter",
                 "--provider=fake:demo",
                 "--decider=local"
             ]
@@ -323,7 +327,7 @@ mod tests {
         c.models.insert("Ollama".into(), " x --host 0.0.0.0 ".into());
         let a = arguments(&c, 5);
         assert_eq!(
-            &a[5..],
+            &a[7..],
             [
                 "--provider=ollama:x --host 0.0.0.0",
                 "--stt=whisper:small",

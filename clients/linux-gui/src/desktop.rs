@@ -23,7 +23,7 @@ pub fn bind_keys(app: AppHandle<Ui>) {
         let wanted = [
             Shortcut {
                 id: TALK,
-                description: t("Talk to Freefall (hold)"),
+                description: t("Talk to Freefall (on and off)"),
                 trigger: "CTRL+ALT+space",
             },
             Shortcut {

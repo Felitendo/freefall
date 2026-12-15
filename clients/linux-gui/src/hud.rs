@@ -31,6 +31,8 @@ pub enum Look {
 pub struct Hud {
     pub look: Look,
     pub level: Meter,
+    /// The microphone is open, whatever else the bar shows.
+    pub talking: bool,
     pub app: Option<AppHandle<Ui>>,
 }
 
@@ -133,6 +135,7 @@ pub fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
         Look::Busy { title, detail } => row()
             .child(Spinner::new().size(16.0).build(p.k).key("spinner"))
             .child(copy(title, detail.as_deref()))
+            .children(h.talking.then(|| h.level.view(p)))
             .child(stop()),
         Look::Done { text, good } => {
             let (glyph, tint) = if *good {
@@ -143,6 +146,7 @@ pub fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
             row()
                 .child(icon(glyph, 16.0).key("glyph").color(tint).a11y_hidden())
                 .child(copy(text, None))
+                .children(h.talking.then(|| h.level.view(p)))
                 .child(
                     Button::new(t("Open"))
                         .variant(ButtonVariant::Ghost)

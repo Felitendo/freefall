@@ -70,18 +70,9 @@ impl Question {
     }
 }
 
-/// How the last key press on "talk" goes on.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Talk {
-    Off,
-    /// Since when the key or button is held.
-    Held(Instant),
-    /// A tap started it; the next one ends it.
-    Latched,
-}
-
-/// A press shorter than this is a tap: it keeps listening.
-const TAP: Duration = Duration::from_millis(350);
+/// A desktop may report a held shortcut again and again. A press this soon
+/// after the last one, without letting go, is the same press.
+const REPEAT: Duration = Duration::from_secs(1);
 /// How long the status bar shows a finished task.
 const LINGER: Duration = Duration::from_secs(7);
 const KEEP_ITEMS: usize = 300;
@@ -110,7 +101,10 @@ pub struct Ui {
     pub active: BTreeSet<String>,
     pub asked: bool,
     pub connecting: bool,
-    pub talk: Talk,
+    /// Hands-free talk is on: the microphone is open.
+    pub talking: bool,
+    /// When the talk keys went down; none once they are up.
+    pressed: Option<Instant>,
     pub level: Meter,
     pub question: Option<Question>,
     pub brain: brain::State,
@@ -162,7 +156,8 @@ impl Ui {
             active: BTreeSet::new(),
             asked: false,
             connecting: false,
-            talk: Talk::Off,
+            talking: false,
+            pressed: None,
             level: Meter::default(),
             question: None,
             brain: brain::State::Off,
@@ -277,7 +272,10 @@ impl Ui {
     }
 
     pub fn restart_brain(&mut self) {
-        self.stop();
+        self.stop_task();
+        if let Some(h) = &self.host {
+            h.engine.send(Cmd::Disconnect);
+        }
         self.start_brain();
     }
 
@@ -364,7 +362,7 @@ impl Ui {
         if !allowed {
             if self.cfg.mode == Mode::Drive {
                 self.cfg.mode = Mode::DryRun;
-                self.stop();
+                self.stop_task();
             }
             // The desktop forgets it too and asks again next time.
             freefall_linux::portal::forget_grants();
@@ -515,67 +513,83 @@ impl Ui {
         }
     }
 
+    /// The talk keys went down: hands-free talk goes on or off.
     pub fn talk_pressed(&mut self) {
-        match self.talk {
-            Talk::Off => {
-                if !self.speech_usable() {
-                    self.error = Some(t("Voice needs a speech model first. Download one here.").into());
-                    self.pane = Pane::Voice;
-                    if let Some(h) = &self.host {
-                        h.app.open();
-                    }
-                    return;
-                }
-                if !self.ready() {
-                    return;
-                }
-                self.error = None;
-                self.talk = Talk::Held(Instant::now());
-                if let Some(h) = &self.host {
-                    h.engine.send(Cmd::TalkStart);
-                }
-                self.show_hud(Look::Listening);
-            }
-            Talk::Latched => self.end_talk(),
-            Talk::Held(_) => {} // key repeat
+        let held = self.pressed.replace(Instant::now());
+        if held.is_none_or(|t| t.elapsed() > REPEAT) {
+            self.toggle_talk();
         }
     }
 
     pub fn talk_released(&mut self) {
-        match self.talk {
-            Talk::Held(since) if since.elapsed() < TAP => self.talk = Talk::Latched,
-            Talk::Held(_) => self.end_talk(),
-            _ => {}
-        }
+        self.pressed = None;
     }
 
-    /// The button in the window: one click starts, the next one ends.
-    pub fn talk_clicked(&mut self) {
-        self.talk_pressed();
-        if matches!(self.talk, Talk::Held(_)) {
-            self.talk = Talk::Latched;
+    /// Freefall listens until the next press, also while it works.
+    pub fn toggle_talk(&mut self) {
+        if self.talking {
+            self.end_talk();
+            return;
         }
-    }
-
-    fn end_talk(&mut self) {
-        self.talk = Talk::Off;
-        self.asked = true;
+        if !self.speech_usable() {
+            self.error = Some(t("Voice needs a speech model first. Download one here.").into());
+            self.pane = Pane::Voice;
+            if let Some(h) = &self.host {
+                h.app.open();
+            }
+            return;
+        }
+        if !self.ready() {
+            return;
+        }
+        self.error = None;
+        self.set_talking(true);
         if let Some(h) = &self.host {
-            h.engine.send(Cmd::TalkStop);
+            h.engine.send(Cmd::Talk(true));
         }
-        self.show_hud(Look::Busy {
-            title: t("Understanding").into(),
-            detail: None,
-        });
+        if !self.busy() {
+            self.show_hud(Look::Listening);
+        }
         self.step_aside();
     }
 
+    /// The microphone goes off; a running task goes on.
+    fn end_talk(&mut self) {
+        self.set_talking(false);
+        if let Some(h) = &self.host {
+            h.engine.send(Cmd::Talk(false));
+        }
+        if !self.busy() {
+            self.linger(Look::Done {
+                text: t("Freefall no longer listens").into(),
+                good: true,
+            });
+        }
+    }
+
+    fn set_talking(&mut self, on: bool) {
+        self.talking = on;
+        self.level.set(0.0);
+        if let Some(h) = &self.host {
+            h.hud.update(move |s, _| s.talking = on);
+        }
+    }
+
+    /// The stop keys and buttons: first what runs, and the conversation goes
+    /// on. With nothing running, they end the conversation.
     pub fn stop(&mut self) {
-        let was_busy = self.busy() || self.talk != Talk::Off;
+        if self.busy() {
+            self.stop_task();
+        } else if self.talking {
+            self.end_talk();
+        }
+    }
+
+    fn stop_task(&mut self) {
         if let Some(h) = &self.host {
             h.engine.stop();
         }
-        if was_busy {
+        if self.busy() {
             self.settle();
             self.push(Item::Note(t("Stopped").into()));
             self.linger(Look::Done {
@@ -591,8 +605,6 @@ impl Ui {
         self.asked = false;
         self.connecting = false;
         self.question = None;
-        self.talk = Talk::Off;
-        self.level.set(0.0);
         for i in &mut self.items {
             if let Item::Step { done, .. } = i {
                 *done = true;
@@ -637,10 +649,14 @@ impl Ui {
             }
             Event::Connected => {
                 self.connecting = false;
-                self.show_hud(Look::Busy {
-                    title: t("Thinking").into(),
-                    detail: None,
-                });
+                if self.busy() {
+                    self.show_hud(Look::Busy {
+                        title: t("Thinking").into(),
+                        detail: None,
+                    });
+                } else if self.talking {
+                    self.show_hud(Look::Listening);
+                }
             }
             Event::Disconnected => {
                 self.active.clear();
@@ -649,19 +665,25 @@ impl Ui {
             }
             Event::Recording(true) => {}
             Event::Recording(false) => {
-                self.level.set(0.0);
-                if self.talk != Talk::Off {
-                    // The two minutes are over.
-                    self.talk = Talk::Off;
-                    self.asked = true;
+                // Off because of a problem, which comes as an event of its own.
+                if self.talking {
+                    self.set_talking(false);
                 }
             }
-            Event::TooShort => {
+            Event::Heard => {
+                if !self.busy() {
+                    self.show_hud(Look::Busy {
+                        title: t("Understanding").into(),
+                        detail: None,
+                    });
+                }
+                self.asked = true;
+            }
+            Event::Unheard => {
                 self.asked = false;
-                self.linger(Look::Done {
-                    text: t("That was too short. Hold the keys while you speak.").into(),
-                    good: false,
-                });
+                if !self.busy() {
+                    self.rest();
+                }
             }
             Event::Level(l) => self.level.set(l),
             Event::Label(l) => self.label = l,
@@ -720,14 +742,15 @@ impl Ui {
                 self.linger(Look::Done { text, good: false });
             }
             Event::Stopped => {
+                // Esc twice in some other app, with nothing running, is no news.
                 if self.busy() {
                     self.settle();
                     self.push(Item::Note(t("Stopped").into()));
+                    self.linger(Look::Done {
+                        text: t("Stopped").into(),
+                        good: false,
+                    });
                 }
-                self.linger(Look::Done {
-                    text: t("Stopped").into(),
-                    good: false,
-                });
             }
             Event::TookOver => {
                 self.settle();
@@ -744,11 +767,19 @@ impl Ui {
         self.asked = false;
         if matches!(state, "active" | "queued") {
             // A spoken request shows up here for the first time.
-            let last = self.items.iter().rev().find_map(|i| match i {
+            let new = self.active.insert(id);
+            if new {
+                self.show_hud(Look::Busy {
+                    title: t("Thinking").into(),
+                    detail: Some(title.clone()),
+                });
+                self.step_aside();
+            }
+            let known = self.items.iter().rev().find_map(|i| match i {
                 Item::You(text) => Some(text),
                 _ => None,
-            });
-            if self.active.insert(id) && last != Some(&title) && !title.trim().is_empty() {
+            }) == Some(&title);
+            if new && !known && !title.trim().is_empty() {
                 self.push(Item::You(title));
             }
             return;
@@ -816,12 +847,20 @@ impl Ui {
         self.show_hud(look);
         let mine = self.shown;
         self.later(LINGER, move |s| {
-            if s.shown == mine
-                && let Some(h) = &s.host
-            {
-                h.hud.hide();
+            if s.shown == mine {
+                s.rest();
             }
         });
+    }
+
+    /// Nothing to report: the bar goes away, unless the microphone is open.
+    /// Then it stays, so nobody forgets that.
+    fn rest(&mut self) {
+        if self.talking {
+            self.show_hud(Look::Listening);
+        } else if let Some(h) = &self.host {
+            h.hud.hide();
+        }
     }
 
     /// The question with its countdown, once a second.
@@ -856,6 +895,7 @@ impl Ui {
 /// The messages people meet most, in their words.
 fn problem(text: &str) -> String {
     match text {
+        "the microphone went away" => t("The microphone went away, so Freefall no longer listens.").into(),
         "the user cancelled the portal dialog" => {
             t("You did not share the screen, so Freefall could not start.").into()
         }
@@ -904,10 +944,9 @@ mod tests {
         s.event(Event::Say("Here it is".into()));
         s.event(task("1", "done", "open the mail"));
         assert!(!s.busy());
-        s.talk_pressed();
-        s.talk = Talk::Held(Instant::now() - TAP * 2);
-        s.talk_released();
-        assert!(s.busy() && s.talk == Talk::Off);
+        s.toggle_talk();
+        s.event(Event::Heard);
+        assert!(s.busy() && s.talking);
         s.event(task("2", "active", "now close it"));
         assert_eq!(
             s.items,
@@ -926,18 +965,37 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_keeps_listening_until_the_next_one() {
+    fn one_press_starts_the_conversation_and_the_next_one_ends_it() {
         let mut s = ui();
         s.talk_pressed();
+        s.talk_pressed(); // the desktop repeats a held key
         s.talk_released();
-        assert_eq!(s.talk, Talk::Latched);
+        assert!(s.talking);
         s.talk_pressed();
-        assert_eq!(s.talk, Talk::Off);
         s.talk_released();
-        assert_eq!(s.talk, Talk::Off);
+        assert!(!s.talking && !s.busy());
         s.speech.clear();
         s.talk_pressed();
-        assert!(s.talk == Talk::Off && s.pane == Pane::Voice);
+        assert!(!s.talking && s.pane == Pane::Voice);
+    }
+
+    #[test]
+    fn a_conversation_outlives_tasks_stops_and_noise() {
+        let mut s = ui();
+        s.toggle_talk();
+        s.event(Event::Heard);
+        s.event(Event::Unheard);
+        assert!(s.talking && !s.busy());
+        s.event(Event::Heard);
+        s.event(task("1", "active", "write to Anna"));
+        s.event(Event::Heard); // said while it works
+        s.event(task("1", "stopped", "write to Anna"));
+        s.event(task("2", "active", "no, to Ben"));
+        assert!(s.talking && s.busy());
+        s.stop();
+        assert!(s.talking && !s.busy(), "first what runs");
+        s.stop();
+        assert!(!s.talking, "then the microphone");
     }
 
     #[test]

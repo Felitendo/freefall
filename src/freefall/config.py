@@ -83,6 +83,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
+        "allow_enter",
         "pointer",
         "dexter_url",
         "dexter_allow_cleartext",
@@ -197,6 +198,12 @@ class Config:
     # credentials). False: never ask; deny rules still apply. A client can
     # turn it off per session (session.create `confirmations: false`).
     confirmations: bool = True
+    # Return (Enter) without a modifier never asks, whatever has focus, and
+    # neither does a line break or a space in typed text just because the
+    # focus is unknown. Deny rules, Ctrl/Cmd+Return, clicks on Send or Delete
+    # and the risk score of typed text stay as they are. Off unless the user
+    # wants it: Return can send a message or press a focused Delete button.
+    allow_enter: bool = False
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
@@ -218,6 +225,11 @@ class Config:
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
+    # Hands-free talk: the client sends every utterance by itself, also while a
+    # task runs. What the user says then takes the running task's place, one
+    # utterance after the other, and the earlier tasks of the session stay in
+    # the prompt, so "no, the other one" has something to refer to.
+    conversation: bool = False
     partial_every_s: float = 1.0
 
     # live mode (README: Live mode)

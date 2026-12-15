@@ -26,7 +26,7 @@ use freefall_linux::engine::Engine;
 use rune::{App, AppSpec, Tx};
 
 use config::Config;
-use ui::{Host, Item, Pane, Question, Talk, Ui};
+use ui::{Host, Item, Pane, Question, Ui};
 
 /// Rune's own flags: they draw a picture, with no desktop and no threads.
 const HEADLESS: [&str; 8] = [
@@ -125,7 +125,7 @@ const SCENES: &[Scene] = &[
         s.consent = true;
     }),
     ("listening", |s| {
-        s.talk = Talk::Latched;
+        s.talking = true;
         s.level.set(0.7);
     }),
     ("error", |s| {
@@ -186,6 +186,7 @@ fn hud_picture(look: &str, args: Vec<String>) {
     let init = || hud::Hud {
         look: hud::Look::Listening,
         level: hud::Meter::default(),
+        talking: true,
         app: None,
     };
     let spec = AppSpec::<hud::Hud> {
@@ -198,7 +199,12 @@ fn hud_picture(look: &str, args: Vec<String>) {
         .init(move || {
             let level = hud::Meter::default();
             level.set(0.7);
-            hud::Hud { look, level, app: None }
+            hud::Hud {
+                look,
+                level,
+                talking: true,
+                app: None,
+            }
         })
         .run();
 }
@@ -242,6 +248,7 @@ fn main() {
     let state = hud::Hud {
         look: hud::Look::Listening,
         level: meter.clone(),
+        talking: false,
         app: Some(handle.clone()),
     };
     let bar = app.overlay(hud::spec(), state);

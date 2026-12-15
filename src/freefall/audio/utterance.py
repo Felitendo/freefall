@@ -132,6 +132,25 @@ _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
 
+# What an open microphone picks up between requests: never one by itself.
+_HESITATION = {_norm(w) for w in "uh um hm hmm mm mhm mmhmm mm-hmm uh-huh ah oh eh er euh äh ähm öh öhm".split()}
+# These go along with what happens and start nothing, unless Freefall just
+# asked something: then they are the answer.
+_AGREEMENT = {
+    _norm(w) for w in "ok okay yes yeah yep right good great nice cool ja jo genau gut super aha so oui si".split()
+}
+_THANKS = {_norm(w) for w in ("thanks", "thank you", "danke", "vielen dank", "danke schön", "merci", "gracias")}
+
+
+def is_filler(text: str, answering: bool) -> bool:
+    """Hands-free talk: words that are no request, so nothing is planned."""
+    s = _norm(clean_transcript(text))
+    if s in _THANKS:
+        return True
+    known = _HESITATION if answering else _HESITATION | _AGREEMENT
+    return all(w in known for w in s.split())
+
+
 def is_stop(text: str) -> bool:
     s = _norm(clean_transcript(text))
     s = _TRAIL.sub("", _LEAD.sub("", s)).strip()

@@ -8,7 +8,7 @@ use crate::brain;
 use crate::controls::{Choice, GUTTER, Paint, ROW_PX, page, section, select, setting_row, toggle_row};
 use crate::i18n::{t, tf};
 use crate::icons;
-use crate::ui::{Item, Pane, Talk, Ui};
+use crate::ui::{Item, Pane, Ui};
 
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let p = Paint::new(cx.system_dark(), cx.env().scale);
@@ -312,8 +312,8 @@ fn app_row(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
 
 fn welcome(ui: &Ui, p: Paint) -> El {
     let talk = match &ui.keys.talk {
-        Some(k) => tf("Hold {} anywhere and speak, or type below.", k),
-        None => t("Type below, or click the microphone and speak.").to_string(),
+        Some(k) => tf("Press {} anywhere and just talk, or type below.", k),
+        None => t("Type below, or click the microphone and just talk.").to_string(),
     };
     let mut c = col()
         .key("welcome")
@@ -505,37 +505,29 @@ fn question(ui: &Ui, p: Paint) -> Option<El> {
 }
 
 fn composer(ui: &Ui, p: Paint) -> El {
-    let talking = ui.talk != Talk::Off;
-    let field = if talking {
-        row()
-            .key("listening")
-            .grow(1.0)
-            .h(36.0)
-            .px(8.0)
-            .gap(12.0)
-            .center_y()
-            .child(ui.level.view(p))
-            .child(text(t("Listening")).key("word").font(p.k.ty.ui).color(p.muted()))
-    } else {
-        col().key("field").grow(1.0).child(
-            TextInput::new(&ui.ask)
-                .placeholder(t("Type a task"))
-                .label(t("Type a task"))
-                .width(None)
-                .height(36.0)
-                .on_edit(|s: &mut Ui| &mut s.ask)
-                .on_submit(|s: &mut Ui, _| s.submit())
-                .build(p.k)
-                .key("ask"),
-        )
-    };
-    let mic = IconButton::new(if talking { &icons::CHECK } else { &icons::MIC })
-        .label(if talking { t("Done speaking") } else { t("Speak") })
+    let talking = ui.talking;
+    let field = col().key("field").grow(1.0).child(
+        TextInput::new(&ui.ask)
+            .placeholder(if talking {
+                t("Freefall listens. Just talk, or type")
+            } else {
+                t("Type a task")
+            })
+            .label(t("Type a task"))
+            .width(None)
+            .height(36.0)
+            .on_edit(|s: &mut Ui| &mut s.ask)
+            .on_submit(|s: &mut Ui, _| s.submit())
+            .build(p.k)
+            .key("ask"),
+    );
+    let mic = IconButton::new(if talking { &icons::MIC_OFF } else { &icons::MIC })
+        .label(if talking { t("Stop listening") } else { t("Talk") })
         .control_size(rune_kit::ControlSize::Large)
-        .on_press(|s: &mut Ui| s.talk_clicked())
+        .on_press(|s: &mut Ui| s.toggle_talk())
         .build(p.k)
         .key("mic");
-    let go = if ui.busy() || talking {
+    let go = if ui.busy() {
         IconButton::new(&icons::STOP)
             .variant(IconButtonVariant::Contrast)
             .label(t("Stop"))
@@ -554,6 +546,7 @@ fn composer(ui: &Ui, p: Paint) -> El {
         .gap(8.0)
         .center_y()
         .child(field)
+        .children(talking.then(|| ui.level.view(p)))
         .child(mic)
         .child(go.control_size(rune_kit::ControlSize::Large).build(p.k).key("go"))
 }
@@ -806,7 +799,7 @@ fn voice(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                     p,
                     "talk-keys",
                     t("Talk"),
-                    t("Hold it while you speak, or tap it once to start and once to finish."),
+                    t("Press once and Freefall listens all the time, also while it works. Press again to end it."),
                     &ui.keys.talk,
                 ),
                 shortcuts_note(p),
@@ -859,7 +852,7 @@ fn control(ui: &Ui, p: Paint) -> El {
                     ui.cfg.drive_consent,
                     Ui::toggle_consent,
                 ),
-                note(p, t("Before something risky, like sending or deleting, Freefall asks you first.")),
+                note(p, t("Before it clicks something risky, like Send or Delete, Freefall asks you first. Pressing Enter is always allowed.")),
             ],
         ))
         .child(section(

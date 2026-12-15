@@ -19,7 +19,7 @@ from .. import draw, instant
 from ..app_notes import AppNotes
 from ..audio.local_speech import LocalSpeechError
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.utterance import clean_transcript, heard_speech, is_filler, is_stop
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
@@ -192,6 +192,8 @@ class Session:
         self.fresh_after = None
         self.capture = None
         self.transcription = None
+        self.question = False  # the last task ended with one, so "yes" is an answer
+        self.utterances = deque(maxlen=4)  # hands-free: said while one is being transcribed
         self.display = 0
         self.live = None
         # Set from session.create: the app the client aims input at, if any.
@@ -418,21 +420,50 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
+    async def converse(self, pcm, pointer):
+        """Hands-free talk: one utterance after the other, in the order they
+        were said (`cfg.conversation`)."""
+        while True:
+            self.request_pointer = pointer
+            await self.listen(pcm)
+            if not self.utterances:
+                return
+            pcm, pointer = self.utterances.popleft()
+
+    async def interrupt(self, why):
+        """End the running task for what the user just said. It stays in the
+        history, so the next request can correct or continue it."""
+        t = self.tasks.get(self.current) if self.current else None
+        if t is not None:
+            self.remember(t, f"not finished; {why}")
+        await self.stop()
+
     async def listen(self, pcm):
+        # An open microphone hears a lot that is no request: "audio_empty"
+        # tells the client that nothing follows, and it shows no error.
+        unheard = "audio_empty" if self.cfg.conversation else "audio"
         try:
             # Silence is never transcribed (nor sent to a cloud speech service).
             text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
-            if not text:
-                await self.emit("error", code="audio", message="No speech heard")
+            if not text or (
+                self.cfg.conversation and is_filler(text, answering=self.question and not self.turn_busy())
+            ):
+                await self.emit("error", code=unheard, message="No speech heard")
                 return
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
-                await self.stop()
+                if not self.cfg.conversation:
+                    await self.stop()
+                    return
+                await self.interrupt("the user said stop")
+                await self.emit("error", code=unheard, message="Stopped")  # no task comes of it
                 return
+            if self.cfg.conversation and self.turn_busy():
+                await self.interrupt("the user said the next request while it ran, maybe to correct or add to it")
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
@@ -488,6 +519,15 @@ class Session:
                         "time. Nothing was sent. Say it in shorter parts, or type it.",
                     )
                     return
+                pointer = _point(d.get("pointer"))
+                if self.cfg.conversation and self.audio:
+                    pcm = bytes(self.audio)
+                    self.audio.clear()
+                    if self.transcription and not self.transcription.done():
+                        self.utterances.append((pcm, pointer))
+                    else:
+                        self.transcription = asyncio.create_task(self.converse(pcm, pointer))
+                    return
                 # Both are ordinary at the talk keys, not protocol errors: a
                 # tap shorter than the mic's start-up sends no PCM, and a
                 # second utterance can end while the first is transcribing.
@@ -500,7 +540,7 @@ class Session:
                     return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
-                self.request_pointer = _point(d.get("pointer"))
+                self.request_pointer = pointer
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
                 self.audio.clear()
             case "input.text.append":
@@ -704,19 +744,23 @@ class Session:
         return b
 
     @property
+    def keeps_history(self):
+        return bool(self.memory) or self.cfg.conversation
+
+    @property
     def history(self):
         """(request, result, from_user) of earlier tasks that still count:
         none with Memory off, none from another mode, none older than
         HISTORY_TTL_S. Whatever no longer counts is dropped for good."""
         now = self.clock.now()
-        if not self.memory:
+        if not self.keeps_history:
             self._history.clear()
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
     def remember(self, t, outcome):
         """Keep a finished acting task for follow-ups, only while Memory is on."""
-        if not self.memory:
+        if not self.keeps_history:
             self._history.clear()
             return
         _ = self.history  # expire first
@@ -764,6 +808,7 @@ class Session:
             self.user_tasks.add(t.id)
         self.stopped.discard(t.id)
         self.current = t.id
+        self.question = False
         self.job = asyncio.create_task(self.plan(b, t))
         return self.describe(t)
 
@@ -797,6 +842,7 @@ class Session:
                         if outcome != result.status
                         else f"not finished ({result.status})"
                     )
+                self.question = result.status == "asked" or "?" in outcome
                 self.remember(t, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
@@ -1058,8 +1104,11 @@ class Session:
 
     async def stop(self, notify=True):
         self.stopping = True
-        self.audio.clear()
-        self.audio_overflow = False
+        # Said to stop: what the user said after it still counts.
+        if not (self.cfg.conversation and asyncio.current_task() is self.transcription):
+            self.audio.clear()
+            self.audio_overflow = False
+            self.utterances.clear()
         if self.live is not None:
             self.live.cancel_tools()
         self.fresh_after = self.clock.now()

@@ -47,6 +47,33 @@ pub const STRINGS: &[(&str, &str)] = &[
     ),
     ("API key", "API-Schlüssel"),
     ("Allow", "Erlauben"),
+    (
+        "Before it clicks something risky, like Send or Delete, Freefall asks you first. Pressing Enter is always allowed.",
+        "Bevor Freefall etwas Riskantes wie Senden oder Löschen anklickt, fragt es dich. Enter drücken darf es immer.",
+    ),
+    (
+        "Press once and Freefall listens all the time, also while it works. Press again to end it.",
+        "Einmal drücken, und Freefall hört dauerhaft zu, auch während es arbeitet. Nochmal drücken beendet es.",
+    ),
+    (
+        "Press {} anywhere and just talk, or type below.",
+        "Drück irgendwo {} und rede einfach los, oder tippe unten.",
+    ),
+    ("Stop listening", "Nicht mehr zuhören"),
+    ("Talk to Freefall (on and off)", "Mit Freefall sprechen (an und aus)"),
+    (
+        "Type below, or click the microphone and just talk.",
+        "Tippe unten, oder klick aufs Mikrofon und rede einfach los.",
+    ),
+    (
+        "Freefall listens. Just talk, or type",
+        "Freefall hört zu. Rede einfach, oder tippe",
+    ),
+    ("Freefall no longer listens", "Freefall hört nicht mehr zu"),
+    (
+        "The microphone went away, so Freefall no longer listens.",
+        "Das Mikrofon ist weg, darum hört Freefall nicht mehr zu.",
+    ),
     ("Allowed: {}", "Erlaubt: {}"),
     (
         "Answers questions about your screen and never acts.",
@@ -54,10 +81,6 @@ pub const STRINGS: &[(&str, &str)] = &[
     ),
     ("Ask", "Fragen"),
     ("Backspace", "Rücktaste"),
-    (
-        "Before something risky, like sending or deleting, Freefall asks you first.",
-        "Vor riskanten Schritten wie Senden oder Löschen fragt Freefall dich zuerst.",
-    ),
     (
         "Change the keys in your desktop's shortcut settings, under Freefall.",
         "Die Tasten änderst du in den Kurzbefehl-Einstellungen deines Desktops, unter Freefall.",
@@ -70,7 +93,6 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("Detect", "Erkennen"),
     ("Dismiss", "Schließen"),
     ("Done", "Fertig"),
-    ("Done speaking", "Fertig gesprochen"),
     ("Double click", "Doppelklicken"),
     ("Download", "Herunterladen"),
     ("Drag", "Ziehen"),
@@ -107,15 +129,7 @@ pub const STRINGS: &[(&str, &str)] = &[
         "Schlüssel holen: platform.openai.com/api-keys",
     ),
     ("Go to a field", "In ein Feld gehen"),
-    (
-        "Hold it while you speak, or tap it once to start and once to finish.",
-        "Beim Sprechen halten, oder einmal zum Starten und einmal zum Beenden tippen.",
-    ),
     ("Hold {}", "{} halten"),
-    (
-        "Hold {} anywhere and speak, or type below.",
-        "Halte irgendwo {} und sprich, oder tippe unten.",
-    ),
     (
         "It can then click and type in every app. Before risky steps it asks. Your desktop asks once more.",
         "Es kann dann in jeder App klicken und tippen. Vor riskanten Schritten fragt es. Dein Desktop fragt noch einmal nach.",
@@ -198,7 +212,6 @@ pub const STRINGS: &[(&str, &str)] = &[
         "Zeigt, was es tun würde, und klickt nichts.",
     ),
     ("Space", "Leertaste"),
-    ("Speak", "Sprechen"),
     ("Speech model", "Spracherkennung"),
     ("Speech to text", "Sprache zu Text"),
     ("Starting", "Startet"),
@@ -212,13 +225,8 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("Stopping", "Anhalten"),
     ("Take over any time", "Jederzeit übernehmen"),
     ("Talk", "Sprechen"),
-    ("Talk to Freefall (hold)", "Mit Freefall sprechen (halten)"),
     ("Talking", "Sprechen"),
     ("Tasks", "Aufgaben"),
-    (
-        "That was too short. Hold the keys while you speak.",
-        "Das war zu kurz. Halte die Tasten, während du sprichst.",
-    ),
     ("The brain did not start: {}", "Freefall ist nicht gestartet: {}"),
     (
         "The demo only shows a preview. Pick a model to let it act.",
@@ -235,10 +243,6 @@ pub const STRINGS: &[(&str, &str)] = &[
         "Das ist die Demo: ein festes Skript ohne Modell.",
     ),
     ("Type a task", "Aufgabe eingeben"),
-    (
-        "Type below, or click the microphone and speak.",
-        "Tippe unten, oder klick aufs Mikrofon und sprich.",
-    ),
     ("Type “{}”", "„{}“ tippen"),
     ("Understanding", "Versteht dich"),
     ("Use mouse and keyboard", "Maus und Tastatur benutzen"),

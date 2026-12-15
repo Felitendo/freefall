@@ -54,9 +54,18 @@ and in the desktop's own dialog. While a task runs, touching the mouse or the
 keyboard takes over; that needs read access to `/dev/input` (the `input`
 group). Without it the stop keys remain.
 
+Talking is hands-free: the talk keys (Ctrl+Alt+Space) switch the conversation
+on and off. While it is on, the microphone stays open and the status bar says
+so. Each sentence goes to the brain when the speaker pauses for 0.9 s; what is
+said while a task runs takes its place, and "stop" ends it. Only loudness is
+looked at before that, so a video playing on the speakers is heard too. The
+stop keys end the running task first, and with nothing running the
+conversation. The window starts its brain with `--conversation`, and with
+`--allow-enter`: Return never asks, clicks on Send or Delete still do.
+
 Checked on KDE Plasma 6 (Wayland, 125 % scaling): pointer, scroll, drag and
-typing land where they should, takeover, stop keys, push to talk with a local
-speech model. Not checked on GNOME.
+typing land where they should, takeover, stop keys, hands-free talk with a
+local speech model. Not checked on GNOME.
 
 ## Linux client
 

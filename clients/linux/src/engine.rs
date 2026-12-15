@@ -4,14 +4,14 @@
 //!
 //! - One session at a time, opened for the first request and closed after a
 //!   while without one, so the screen is shared only around a task.
-//! - Push to talk records here and reaches the brain only once the user let
-//!   go: a tap by accident sends nothing.
+//! - Hands-free talk: while it is on, the microphone is open and every
+//!   sentence goes to the brain when the user pauses. Silence stays here.
 //! - A stop is a flag the session checks before every command, so it works
 //!   while a batch runs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::privacy::CaptureScope;
@@ -22,6 +22,7 @@ use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 
 use crate::mic::{self, Mic};
+use crate::vad::{Heard, Vad};
 use crate::{CLIENT_NAME, Real, monitor, require_monitor};
 
 /// What the next request runs with.
@@ -42,9 +43,12 @@ pub struct Settings {
 pub enum Cmd {
     Settings(Settings),
     Ask(String),
-    TalkStart,
-    TalkStop,
-    Confirm { id: String, approved: bool },
+    /// Hands-free talk on or off.
+    Talk(bool),
+    Confirm {
+        id: String,
+        approved: bool,
+    },
     Disconnect,
 }
 
@@ -56,8 +60,10 @@ pub enum Event {
     Disconnected,
     /// The microphone went on or off.
     Recording(bool),
-    /// A slip on the keys: nothing was sent.
-    TooShort,
+    /// A sentence went to the brain.
+    Heard,
+    /// It was no request: noise, or a word like "mhm".
+    Unheard,
     /// How loud the user is, 0 to 1.
     Level(f32),
     /// The brain's one-word state: Listening, Thinking, Working, ...
@@ -94,11 +100,6 @@ const IDLE: Duration = Duration::from_secs(60);
 const IDLE_PRIVATE: Duration = Duration::from_secs(15 * 60);
 const BRAIN_START: Duration = Duration::from_secs(20);
 const FRAME_EVERY: Duration = Duration::from_millis(500);
-/// Shorter than this is a slip on the keys, not speech.
-const MIN_TALK_S: f32 = 0.35;
-const LAST_WORDS: Duration = Duration::from_millis(120);
-/// The brain takes at most two minutes.
-const MAX_TALK_S: f32 = 115.0;
 
 /// The window's end. Dropping it ends the thread.
 #[derive(Clone)]
@@ -137,7 +138,7 @@ impl Engine {
 
     pub fn send(&self, cmd: Cmd) {
         // A new request is the user's word that a stop is over.
-        if matches!(cmd, Cmd::Ask(_) | Cmd::TalkStart) {
+        if matches!(cmd, Cmd::Ask(_) | Cmd::Talk(true)) {
             self.stop.store(false, SeqCst);
         }
         let _ = self.tx.send(cmd);
@@ -169,7 +170,9 @@ impl Live {
 
 struct Talk {
     mic: Mic,
-    pcm: Vec<u8>,
+    vad: Vad,
+    /// The last one the window got.
+    level: f32,
 }
 
 struct Worker {
@@ -229,15 +232,7 @@ impl Worker {
                 });
                 self.report(sent);
             }
-            Cmd::TalkStart if self.talk.is_none() => match Mic::start() {
-                Ok(mic) => {
-                    self.talk = Some(Talk { mic, pcm: Vec::new() });
-                    self.emit(Event::Recording(true));
-                }
-                Err(e) => self.emit(Event::Error(e)),
-            },
-            Cmd::TalkStart => {}
-            Cmd::TalkStop => self.end_talk(),
+            Cmd::Talk(on) => self.talk(on),
             Cmd::Confirm { id, approved } => {
                 if let Some(l) = self.live.as_mut() {
                     let sent = l.client.reply_confirm(&id, approved).map(|_| ());
@@ -270,52 +265,82 @@ impl Worker {
         self.live.as_ref().map(|l| &l.settings) != self.settings.as_ref()
     }
 
-    /// Collect what the microphone heard.
-    fn listen(&mut self) {
-        let Some(t) = self.talk.as_mut() else { return };
-        let mut level = None;
-        for chunk in t.mic.chunks.try_iter() {
-            level = Some(mic::level(&chunk));
-            t.pcm.extend_from_slice(&chunk);
-        }
-        let full = mic::seconds(t.pcm.len()) >= MAX_TALK_S;
-        if let Some(l) = level {
-            self.emit(Event::Level(l));
-        }
-        if self.stop.load(SeqCst) {
-            self.talk = None; // thrown away
-            self.emit(Event::Recording(false));
-        } else if full {
-            self.end_talk();
+    /// Hands-free: the microphone stays open and every sentence goes out when
+    /// the user pauses, also while a task runs.
+    fn talk(&mut self, on: bool) {
+        if !on {
+            self.hang_up();
+        } else if self.talk.is_none() {
+            // First the microphone: what is said while the session opens waits there.
+            let opened = Mic::start().and_then(|mic| {
+                self.talk = Some(Talk {
+                    mic,
+                    vad: Vad::default(),
+                    level: 0.0,
+                });
+                self.emit(Event::Recording(true));
+                self.connected().map(|_| ())
+            });
+            if opened.is_err() {
+                self.hang_up();
+            }
+            self.report(opened);
         }
     }
 
-    fn end_talk(&mut self) {
-        let Some(mut t) = self.talk.take() else { return };
-        // The last words are still on their way from the microphone.
-        let end = Instant::now() + LAST_WORDS;
-        while Instant::now() < end {
-            if let Ok(chunk) = t.mic.chunks.recv_timeout(Duration::from_millis(20)) {
-                t.pcm.extend_from_slice(&chunk);
-            }
+    fn hang_up(&mut self) {
+        if self.talk.take().is_some() {
+            self.emit(Event::Recording(false));
         }
-        let pcm = std::mem::take(&mut t.pcm);
-        drop(t);
-        self.emit(Event::Recording(false));
-        if mic::seconds(pcm.len()) < MIN_TALK_S {
-            self.emit(Event::TooShort);
-            return;
+    }
+
+    /// Follow what the microphone hears.
+    fn listen(&mut self) {
+        let Some(t) = self.talk.as_mut() else { return };
+        // With a session open, the stop reaches it and `turn` in one go.
+        if self.live.is_none() && self.stop.swap(false, SeqCst) {
+            t.vad.drop_utterance();
         }
-        let sent = self.connected().and_then(|l| {
-            l.client.capture_once()?;
-            for chunk in pcm.chunks(32 * 1024) {
-                l.client.send_audio(chunk)?;
+        let mut said = Vec::new();
+        let mut level = None;
+        let gone = loop {
+            match t.mic.chunks.try_recv() {
+                Ok(chunk) => {
+                    level = Some(mic::level(&chunk));
+                    if let Some(Heard::End(pcm)) = t.vad.feed(&chunk) {
+                        said.push(pcm);
+                    }
+                }
+                Err(e) => break e == TryRecvError::Disconnected,
             }
-            l.client.end_audio()?;
-            l.asked = Some(Instant::now());
-            Ok(())
-        });
-        self.report(sent);
+        };
+        let level = level.filter(|l| (l - t.level).abs() > 0.02);
+        if let Some(l) = level {
+            t.level = l;
+            self.emit(Event::Level(l));
+        }
+        for pcm in said {
+            let sent = self.send_speech(&pcm);
+            if sent.is_ok() {
+                self.emit(Event::Heard);
+            }
+            self.report(sent);
+        }
+        if gone {
+            self.hang_up();
+            self.emit(Event::Error("the microphone went away".into()));
+        }
+    }
+
+    fn send_speech(&mut self, pcm: &[u8]) -> Result<(), String> {
+        let l = self.connected()?;
+        l.client.capture_once()?;
+        for chunk in pcm.chunks(32 * 1024) {
+            l.client.send_audio(chunk)?;
+        }
+        l.client.end_audio()?;
+        l.asked = Some(Instant::now());
+        Ok(())
     }
 
     /// The session for the current settings, opened if there is none.
@@ -425,6 +450,9 @@ impl Worker {
         if stopped {
             l.active.clear();
             l.asked = None;
+            if let Some(t) = self.talk.as_mut() {
+                t.vad.drop_utterance();
+            }
         }
         let took_over = l.client.takeovers > takeovers;
         // Local notes pile up in the session; the window keeps its own.
@@ -432,7 +460,8 @@ impl Worker {
         l.client.said.clear();
         l.client.labels.clear();
         l.client.results.clear();
-        if l.busy() {
+        // A conversation keeps its session, and with it what was said before.
+        if l.busy() || self.talk.is_some() {
             l.last_use = Instant::now();
         }
         let idle = if l.settings.mode == Mode::Background {
@@ -463,6 +492,9 @@ fn translate(l: &mut Live, e: BrainEvent) -> Option<Event> {
         BrainEvent::Say(x) => Event::Say(x.text),
         BrainEvent::Error(x) => {
             l.asked = None;
+            if x.code == "audio_empty" {
+                return Some(Event::Unheard);
+            }
             Event::Error(x.message)
         }
         BrainEvent::ConfirmRequest(r) => Event::Confirm {

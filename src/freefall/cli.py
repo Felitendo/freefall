@@ -45,6 +45,8 @@ def _config_from_args(args) -> Config:
         "stt_language": getattr(args, "stt_language", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
+        "allow_enter": getattr(args, "allow_enter", None),
+        "conversation": getattr(args, "conversation", None),
     }
     cfg = load_config(getattr(args, "config", None), overrides)
     from .audio.stt import normalize_language
@@ -533,7 +535,9 @@ def claude_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | N
         "signed-out": "not signed in",
         "unknown": "sign-in state unknown",
     }[state]
-    line = f"Claude Code CLI at {claude}, {words}" + ("; selected" if selected else "; use it with --provider claude-code:")
+    line = f"Claude Code CLI at {claude}, {words}" + (
+        "; selected" if selected else "; use it with --provider claude-code:"
+    )
     if selected and state in ("signed-out", "unknown"):
         return line, f"The Claude plan is selected but the CLI is {words}. {claude_code.SIGN_IN_HINT}"
     return line, None
@@ -1260,6 +1264,18 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
+    serve.add_argument(
+        "--allow-enter",
+        action="store_true",
+        default=None,
+        help="never ask before pressing Return; other risky actions still ask",
+    )
+    serve.add_argument(
+        "--conversation",
+        action="store_true",
+        default=None,
+        help="hands-free talk: what is said while a task runs takes its place",
+    )
     serve.set_defaults(func=cmd_serve)
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])

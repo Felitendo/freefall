@@ -1,4 +1,4 @@
-//! The microphone for push to talk: PCM16, 24 kHz, mono, as the brain wants
+//! The microphone: PCM16, 24 kHz, mono, as the brain wants
 //! it, from PipeWire's own recorder (`pw-record`). It records only between
 //! [`Mic::start`] and the drop, so the microphone is off the rest of the time.
 
@@ -49,6 +49,11 @@ impl Drop for Mic {
 /// How loud a chunk is, 0 to 1, on a scale that looks right in a meter:
 /// -50 dB is silence, -10 dB is loud speech.
 pub fn level(pcm: &[u8]) -> f32 {
+    ((db(pcm) + 50.0) / 40.0).clamp(0.0, 1.0)
+}
+
+/// How loud a chunk is, in dB below the loudest there is.
+pub fn db(pcm: &[u8]) -> f32 {
     let mut sum = 0f64;
     let mut n = 0u32;
     for s in pcm.chunks_exact(2) {
@@ -57,10 +62,9 @@ pub fn level(pcm: &[u8]) -> f32 {
         n += 1;
     }
     if n == 0 || sum == 0.0 {
-        return 0.0;
+        return -120.0;
     }
-    let db = 10.0 * (sum / n as f64).log10();
-    ((db + 50.0) / 40.0).clamp(0.0, 1.0) as f32
+    (10.0 * (sum / n as f64).log10()) as f32
 }
 
 /// Seconds of sound in `bytes`.
