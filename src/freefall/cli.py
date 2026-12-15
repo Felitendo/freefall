@@ -74,6 +74,7 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "claude-code",
         "parakeet",
         "canary",
         "whisper",
@@ -406,6 +407,7 @@ def doctor_fixes(
             "No model is reachable: no API key in the environment and no local server running. Pick one: "
             "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
             "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
+            "A Claude plan works the same way: claude auth login, then --provider claude-code:. "
             "Using the app instead? Paste the key in Freefall.app > Settings > Models; the app hands it "
             "only to the brain it starts, not to this terminal. To try it with no model at all: "
             "freefall run --provider fake:demo --text hi"
@@ -513,6 +515,47 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     )
 
 
+def claude_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
+    """(status line, fix or None) for the Claude plan, like `chatgpt_plan_check`."""
+    from .providers import claude_code
+
+    claude = (find or claude_code.find_claude)(cfg)
+    selected = split_spec(cfg.provider)[0] == "claude-code"
+    if not claude:
+        return (
+            "Claude Code CLI not found (optional: lets Freefall use your Claude plan, provider claude-code:)",
+            claude_code.INSTALL_HINT if selected else None,
+        )
+    state = (status or claude_code.login_status)(claude)
+    words = {
+        "claude": "signed in with Claude",
+        "api-key": "signed in with an API key (not a Claude plan)",
+        "signed-out": "not signed in",
+        "unknown": "sign-in state unknown",
+    }[state]
+    line = f"Claude Code CLI at {claude}, {words}" + ("; selected" if selected else "; use it with --provider claude-code:")
+    if selected and state in ("signed-out", "unknown"):
+        return line, f"The Claude plan is selected but the CLI is {words}. {claude_code.SIGN_IN_HINT}"
+    return line, None
+
+
+def cmd_plans(args: argparse.Namespace) -> int:
+    """For apps: which plans can run without an API key. One line per plan,
+    `<provider> <ready|signed-out|missing>`; no account, no token."""
+    from .providers import chatgpt, claude_code
+
+    cfg = _config_from_args(args)
+    for name, find, status in (
+        ("claude-code", claude_code.find_claude, claude_code.login_status),
+        ("chatgpt", chatgpt.find_codex, chatgpt.login_status),
+    ):
+        cli = find(cfg)
+        # An API key sign-in works too: the CLI pays with what it has.
+        ready = cli is not None and status(cli) in ("claude", "chatgpt", "api-key")
+        print(name, "ready" if ready else "signed-out" if cli else "missing")
+    return 0
+
+
 def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
     """(status line, fix or None) for "Use my ChatGPT plan". Runs only
     `codex login status` and reports its category: never a token, never the
@@ -613,8 +656,12 @@ def cmd_doctor(args) -> int:
     print(f"Voice (speech-to-text): {voice_line}")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print(f"ChatGPT plan: {plan_line}")
+    claude_line, claude_fix = claude_plan_check(cfg)
+    print(f"Claude plan: {claude_line}")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
     up = _local_up(local)
+    if "signed in with Claude" in claude_line:
+        up.add("claude-code")
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
     fixes = doctor_fixes(perms, keys, up, cfg, _host_app())
@@ -622,6 +669,8 @@ def cmd_doctor(args) -> int:
         fixes.append(point_fix)
     if voice_fix:
         fixes.append(voice_fix)
+    if claude_fix:
+        fixes.append(claude_fix)
     if plan_fix:
         fixes.append(plan_fix)
     for note in doctor_notes(cfg):
@@ -1157,6 +1206,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--stt", help="check this speech-to-text spec instead of the configured one (e.g. whisper-local)")
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
+
+    pl = sub.add_parser("plans", help="show which Claude or ChatGPT sign-in can be used without an API key")
+    pl.add_argument("--config", help="TOML config path")
+    pl.set_defaults(func=cmd_plans)
 
     m = sub.add_parser("models", help="list a provider's public models (OpenRouter, Vercel AI Gateway); no key is sent")
     m.add_argument("--config", help="TOML config path")
