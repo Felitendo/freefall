@@ -386,6 +386,17 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// What the brain noted about the task, newest first: the final answer
+    /// of a finished one.
+    #[serde(default)]
+    pub notes: Value,
+}
+
+impl TaskUpdated {
+    pub fn note(&self) -> Option<&str> {
+        let first = self.notes.as_array().and_then(|n| n.first()).unwrap_or(&self.notes);
+        first.as_str().map(str::trim).filter(|n| !n.is_empty())
+    }
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.

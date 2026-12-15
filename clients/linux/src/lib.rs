@@ -30,9 +30,13 @@
 pub mod atspi;
 pub mod ax;
 pub mod display;
+pub mod engine;
+pub mod evdev;
 pub mod input;
 pub mod keysyms;
+pub mod mic;
 pub mod monitor;
+pub mod open;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
@@ -58,6 +62,29 @@ use freefall_client_core::session::UserMonitor;
 use crate::monitor::ChannelMonitor;
 
 pub const CLIENT_NAME: &str = "freefall-linux/0.1";
+
+/// Where Freefall keeps what it remembers between runs.
+pub fn state_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(Into::into)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("freefall"))
+}
+
+/// Write a file only the user can read, in one step.
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("new");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&tmp)?.write_all(text.as_bytes())?;
+    std::fs::rename(tmp, path)
+}
 
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
@@ -136,13 +163,38 @@ pub fn main() -> i32 {
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, true)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (mode, private);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
+}
+
+/// [`real_backends`] for a client that binds its own stop shortcut: none is
+/// bound here.
+#[cfg(target_os = "linux")]
+pub fn gui_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    linux::build(mode, private, false)
+}
+
+/// An app with a window that Background mode could act in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunningApp {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// The apps on the accessibility bus that have a window, by name. The first
+/// call turns accessibility on; apps may take a moment to show up.
+#[cfg(target_os = "linux")]
+pub fn running_apps() -> Result<Vec<RunningApp>, String> {
+    let mut apps = atspi_dbus::DbusSource::connect()?.windowed_apps();
+    apps.retain(|a| a.pid != std::process::id());
+    apps.sort_by_key(|a| (a.name.to_lowercase(), a.pid));
+    apps.dedup();
+    Ok(apps)
 }
 
 #[cfg(target_os = "linux")]
@@ -171,7 +223,7 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    pub fn build(mode: Mode, private: Option<&str>, shortcut: bool) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (monitor, tx) = ChannelMonitor::new();
@@ -229,8 +281,12 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                // No bound stop shortcut means no monitor: acting modes are refused.
-                let monitor = portal_dbus::start_shortcut_monitor(tx).ok().map(|_| monitor);
+                // Esc twice and takeover need the `input` group, the stop
+                // shortcut a portal that has shortcuts. With neither there is
+                // no monitor and acting modes are refused.
+                let watching = crate::evdev::start(tx.clone(), monitor.alive()).is_ok();
+                let bound = shortcut && portal_dbus::start_shortcut_monitor(tx).is_ok();
+                let monitor = (watching || bound).then_some(monitor);
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),

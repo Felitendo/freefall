@@ -6,13 +6,15 @@
 //! own (drive mode posts through XTest), so they carry `EVENT_TAG` and the
 //! arbiter ignores them.
 //!
-//! Wayland: a client can not see global keys. The GlobalShortcuts portal
-//! binds a stop shortcut the user confirms in the compositor; any activation
-//! stops everything at once.
+//! Wayland: a client can not see global keys. A user in the `input` group
+//! gets the same as on X11 from the kernel's event devices ([`crate::evdev`]).
+//! For everyone, the GlobalShortcuts portal binds a stop shortcut the user
+//! confirms in the compositor; any activation stops everything at once.
 //!
 //! The OS side runs on its own thread and sends here through a channel.
 
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
@@ -99,6 +101,7 @@ pub struct ChannelMonitor {
     dead: bool,
     /// `idle()` keeps its own sender, so the channel never disconnects.
     _keep: Option<Sender<Signal>>,
+    alive: Arc<()>,
 }
 
 impl ChannelMonitor {
@@ -110,6 +113,7 @@ impl ChannelMonitor {
                 start: Instant::now(),
                 dead: false,
                 _keep: None,
+                alive: Arc::new(()),
             },
             tx,
         )
@@ -125,7 +129,13 @@ impl ChannelMonitor {
             start: Instant::now(),
             dead: false,
             _keep: Some(tx),
+            alive: Arc::new(()),
         }
+    }
+
+    /// Gone once this monitor is dropped: how a reader thread knows to end.
+    pub fn alive(&self) -> Weak<()> {
+        Arc::downgrade(&self.alive)
     }
 
     /// Events since the last call, for `RunHooks.user_events`. Never blocks.

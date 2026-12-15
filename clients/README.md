@@ -35,6 +35,29 @@ Modes: dry-run (the default), background, guide (explain, point and draw;
 the client refuses every acting command itself) and drive (needs the app's
 consent flow, so the headless binaries refuse it).
 
+## Linux window
+
+`linux-gui` is the desktop app around the Linux client: a window, a tray icon,
+a status bar and global keys to talk and to stop. It is its own workspace,
+because its UI toolkit (Rune) is a pinned git dependency the client does not
+need.
+
+```
+cargo run --manifest-path clients/linux-gui/Cargo.toml            # needs .venv with Freefall
+cargo run --manifest-path clients/linux-gui/Cargo.toml -- --scene model --snap model.png
+```
+
+It starts the brain itself, keeps API keys in the desktop's password store and
+picks a signed-in Claude Code or Codex CLI when there is one. "Whole desktop"
+uses the RemoteDesktop portal after the user allowed it twice: in the window
+and in the desktop's own dialog. While a task runs, touching the mouse or the
+keyboard takes over; that needs read access to `/dev/input` (the `input`
+group). Without it the stop keys remain.
+
+Checked on KDE Plasma 6 (Wayland, 125 % scaling): pointer, scroll, drag and
+typing land where they should, takeover, stop keys, push to talk with a local
+speech model. Not checked on GNOME.
+
 ## Linux client
 
 ```
@@ -78,5 +101,5 @@ the client, the brain or its metadata.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
-Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
+Linux: `x11rb` 0.13.2, `zbus` 5.19.0 (pure Rust), `jpeg-encoder` 0.6.1 (pure
 Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).

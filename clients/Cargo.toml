@@ -6,6 +6,9 @@
 [workspace]
 resolver = "3"
 members = ["core", "windows", "linux"]
+# The Linux window has its own lock file: its UI framework comes from git with
+# patched crates, which the clients without a window should not depend on.
+exclude = ["linux-gui"]
 
 [workspace.package]
 version = "0.2.0"

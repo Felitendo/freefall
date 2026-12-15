@@ -49,8 +49,30 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// One command as it runs, for the client's UI (never sent anywhere).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// About to run. `at` is where a pixel or element line acts (global points).
+    Start {
+        line: String,
+        at: Option<(f64, f64)>,
+    },
+    End {
+        line: String,
+        error: Option<String>,
+    },
+}
+
+/// Hears every command before and after it runs.
+pub type StepObserver = Box<dyn FnMut(Step)>;
+
+/// After a click on "Allow" the mouse is still on its way somewhere.
+const AFTER_ANSWER: Duration = Duration::from_millis(1200);
+const INTERRUPTED: &str = "bad_command: interrupted by the user";
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+/// No question stays open longer than this, whatever the brain asks for.
+const MAX_CONFIRM: Duration = Duration::from_secs(600);
 
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
@@ -68,10 +90,24 @@ pub struct Client<T: Transport> {
     arbiter: InputArbiter,
     in_flight: Vec<String>,
     stopped: bool,
+    /// How often the user took over (moved the mouse, typed) while it acted.
+    pub takeovers: u32,
+    /// The running task has acted: until it ends, also while the model
+    /// thinks, the user's hand on the mouse or keyboard takes over.
+    acting: bool,
+    /// The user took over: commands that were on their way are refused until
+    /// the brain has ended the task, or the user asks for something new.
+    yielded: bool,
+    /// The user just answered a question, so their hand is still moving.
+    answered: Option<Instant>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    observer: Option<StepObserver>,
+    /// Open questions (`ConfirmPolicy::Ask`) and when each one expires.
+    confirms: Vec<(ConfirmRequest, Instant)>,
+    audio_seq: u32,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -98,7 +134,14 @@ impl<T: Transport> Client<T> {
             arbiter: InputArbiter::new(),
             in_flight: Vec::new(),
             stopped: false,
+            takeovers: 0,
+            acting: false,
+            yielded: false,
+            answered: None,
             monitor: None,
+            observer: None,
+            confirms: Vec::new(),
+            audio_seq: 0,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -112,6 +155,15 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// The user asks for something new after a stop: the same session goes on.
+    /// Only ever call it for the user's own new request.
+    pub fn resume(&mut self) {
+        self.stopped = false;
+        self.acting = false;
+        self.answered = None;
+        self.arbiter = InputArbiter::new();
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -164,7 +216,58 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.yielded = false;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Push to talk: one chunk of PCM16 24 kHz mono. The brain turns it into
+    /// text and starts the task after [`Self::end_audio`].
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if self.stopped || pcm.is_empty() {
+            return Ok(());
+        }
+        self.audio_seq += 1;
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm);
+        self.t.send_binary(frame)
+    }
+
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.yielded = false;
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Hear every command before and after it runs.
+    pub fn set_observer(&mut self, observer: StepObserver) {
+        self.observer = Some(observer);
+    }
+
+    /// The questions waiting for the user (`ConfirmPolicy::Ask`).
+    pub fn open_confirms(&mut self) -> Vec<ConfirmRequest> {
+        let now = Instant::now();
+        self.confirms.retain(|(_, until)| *until > now);
+        self.confirms.iter().map(|(r, _)| r.clone()).collect()
+    }
+
+    /// The user's answer. False when the question is gone (answered, expired).
+    pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
+        if !self.open_confirms().iter().any(|r| r.confirm_id == confirm_id) {
+            return Ok(false);
+        }
+        self.confirms.retain(|(r, _)| r.confirm_id != confirm_id);
+        self.answered = Some(Instant::now());
+        let approved = approved && !self.stopped;
+        self.send_confirm(confirm_id, approved)?;
+        Ok(true)
+    }
+
+    fn send_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -287,32 +390,31 @@ impl<T: Transport> Client<T> {
                     // The user moves first: a takeover or Esc twice since the
                     // last command NACKs the rest, which then never run.
                     if self.poll_user()? != Decision::Ignore {
-                        let at = self.now();
-                        results.extend(c.cmds[i..].iter().map(|c| CommandResult {
-                            cmd_id: c.cmd_id.clone(),
-                            ok: false,
-                            at,
-                            error: Some("bad_command: interrupted by the user".into()),
-                            observed: None,
-                        }));
+                        results.extend(self.interrupted(&c.cmds[i..]));
                         break;
                     }
+                    let takeovers = self.takeovers;
                     results.push(self.execute(cmd));
+                    if self.takeovers != takeovers {
+                        // Taken over in the middle of a wait.
+                        results.extend(self.interrupted(&c.cmds[i + 1..]));
+                        break;
+                    }
                 }
                 self.in_flight.clear();
                 self.results.extend(results.iter().cloned());
                 self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
             }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask && !self.stopped => {
+                let wait = Duration::try_from_secs_f64(r.countdown_s)
+                    .unwrap_or_default()
+                    .min(MAX_CONFIRM);
+                self.confirms.push((r.clone(), Instant::now() + wait));
+            }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                self.send_confirm(&r.confirm_id, approved)?;
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -337,13 +439,61 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            // A question belongs to its task: it ends with it.
+            BrainEvent::TaskUpdated(t) if matches!(t.state.as_str(), "done" | "stopped") => {
+                self.confirms.clear();
+                self.acting = false;
+                self.yielded = false;
+            }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
 
+    /// Results for commands the user's takeover kept from running.
+    fn interrupted(&self, cmds: &[WireCommand]) -> Vec<CommandResult> {
+        let at = self.now();
+        cmds.iter()
+            .map(|c| CommandResult {
+                cmd_id: c.cmd_id.clone(),
+                ok: false,
+                at,
+                error: Some(INTERRUPTED.into()),
+                observed: None,
+            })
+            .collect()
+    }
+
+    /// `wait MS`: give the app time, and keep watching for the user.
+    fn wait(&mut self, ms: u64) -> Result<Value, String> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        loop {
+            if self.poll_user()? != Decision::Ignore {
+                return Err(INTERRUPTED.into());
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(json!({ "via": "noop" }));
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
+    }
+
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        if self.observer.is_some() {
+            let at = self.point_of(c);
+            self.observe(Step::Start {
+                line: c.line.clone(),
+                at,
+            });
+        }
         let outcome = self.run(c);
+        if self.observer.is_some() {
+            self.observe(Step::End {
+                line: c.line.clone(),
+                error: outcome.as_ref().err().cloned(),
+            });
+        }
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -363,11 +513,47 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    fn observe(&mut self, step: Step) {
+        if let Some(o) = self.observer.as_mut() {
+            o(step);
+        }
+    }
+
+    /// Where a line acts, in global points: its first pointer position, or
+    /// the middle of its element.
+    fn point_of(&self, c: &WireCommand) -> Option<(f64, f64)> {
+        let line = lines::parse(&c.line).ok()?;
+        if let Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } = &line {
+            let r = c.element.as_ref()?;
+            let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table)?;
+            let el = table.iter().find(|e| e.n == Some(*n))?;
+            let (_, m) = self.frames.back()?;
+            return m.to_global(el.x + el.w / 2, el.y + el.h / 2).ok();
+        }
+        let seq = c.frame_seq.or(c.seq)?;
+        let (_, m) = self.frames.iter().find(|(s, _)| *s == seq)?;
+        plan::plan(&line, m).ok()?.into_iter().find_map(|e| match e {
+            plan::PlannedEvent::MouseMove { x, y } => Some((x, y)),
+            _ => None,
+        })
+    }
+
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        if self.yielded {
+            return Err(INTERRUPTED.into());
+        }
+        if !self.open_confirms().is_empty() {
+            return Err("bad_command: waiting for the user's answer".into());
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Wait { ms } = line
+            && !self.cfg.mode.posts_nothing()
+        {
+            return self.wait(ms);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -399,6 +585,7 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        self.acting = true;
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
@@ -463,9 +650,9 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; a client whose
+    /// input backend has no launcher says so instead of acknowledging it.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -475,7 +662,8 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        self.b.input.open(name)?;
+        Ok(json!({ "via": "noop", "opened": name }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -544,13 +732,22 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.in_flight.is_empty() || !self.b.input.held().is_empty());
+        let answering = !self.open_confirms().is_empty() || self.answered.is_some_and(|t| t.elapsed() < AFTER_ANSWER);
+        let busy =
+            interrupts && !answering && (self.acting || !self.in_flight.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
+            Decision::Interrupt => {
+                self.takeovers += 1;
+                self.acting = false;
+                self.yielded = true;
+                NackScope::UserInput
+            }
             Decision::KillAll => {
                 self.stopped = true;
+                self.acting = false;
+                self.confirms.clear();
                 NackScope::Escape
             }
         };

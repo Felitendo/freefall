@@ -563,3 +563,177 @@ fn client_state_never_names_another_app() {
     c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
     assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
 }
+
+#[test]
+fn a_question_waits_for_the_user_and_nothing_runs_meanwhile() {
+    let ask = |brain: &mut Brain, c: &mut Client<MemTransport>, id: &str, secs: f64| {
+        brain.say(
+            "confirm.request",
+            json!({"confirm_id": id, "summary": "Send the mail", "countdown_s": secs}),
+        );
+        c.pump(T).unwrap();
+    };
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    let wait = json!([{"cmd_id": "c1", "line": "click 5 5", "frame_seq": 1, "mode": "dry-run"}]);
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    ask(&mut brain, &mut c, "q1", 60.0);
+    assert!(brain.idle(), "no answer before the user gave one");
+    assert_eq!(c.open_confirms()[0].summary, "Send the mail");
+    let r = command(&mut brain, &mut c, wait.clone());
+    assert_eq!(r[0]["error"], json!("bad_command: waiting for the user's answer"));
+    assert!(!c.reply_confirm("other", true).unwrap());
+    assert!(c.reply_confirm("q1", true).unwrap());
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "q1", "approved": true})
+    );
+    assert!(!c.reply_confirm("q1", true).unwrap(), "answered once");
+    assert_eq!(command(&mut brain, &mut c, wait.clone())[0]["ok"], json!(true));
+    // An expired question and one whose task ended are gone.
+    ask(&mut brain, &mut c, "q2", 0.0);
+    assert!(c.open_confirms().is_empty() && !c.reply_confirm("q2", true).unwrap());
+    ask(&mut brain, &mut c, "q3", 60.0);
+    brain.say(
+        "task.updated",
+        json!({"task_id": 1, "state": "stopped", "title": "mail"}),
+    );
+    c.pump(T).unwrap();
+    assert!(c.open_confirms().is_empty());
+    assert_eq!(command(&mut brain, &mut c, wait)[0]["ok"], json!(true));
+}
+
+#[test]
+fn push_to_talk_sends_numbered_audio_and_its_end() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.send_audio(&[]).unwrap();
+    c.send_audio(&[1, 2, 3, 4]).unwrap();
+    c.send_audio(&[5, 6]).unwrap();
+    c.end_audio().unwrap();
+    assert_eq!(brain.expect("media"), json!({"kind": 2, "seq": 1}));
+    assert_eq!(brain.expect("media"), json!({"kind": 2, "seq": 2}));
+    brain.expect("input.audio.end");
+    assert!(brain.idle());
+}
+
+#[test]
+fn the_observer_hears_where_each_line_acts() {
+    use freefall_client_core::session::Step;
+    use std::{cell::RefCell, rc::Rc};
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let steps: Rc<RefCell<Vec<Step>>> = Rc::default();
+    let sink = steps.clone();
+    c.set_observer(Box::new(move |s| sink.borrow_mut().push(s)));
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "c2", "line": "click 640 360", "frame_seq": 9, "mode": "dry-run"},
+        ]),
+    );
+    let line = "click 640 360".to_string();
+    assert_eq!(
+        *steps.borrow(),
+        [
+            Step::Start {
+                line: line.clone(),
+                at: Some((640.5, 360.5))
+            },
+            Step::End {
+                line: line.clone(),
+                error: None
+            },
+            Step::Start {
+                line: line.clone(),
+                at: None
+            },
+            Step::End {
+                line,
+                error: Some("no_frame_mapping".into())
+            },
+        ]
+    );
+}
+
+#[test]
+fn after_a_stop_only_a_new_request_lets_commands_run() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let esc = |t| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    c.on_user_event(esc(1.0)).unwrap();
+    assert_eq!(c.on_user_event(esc(1.2)).unwrap(), Decision::KillAll);
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    let click = json!([{"cmd_id": "c1", "line": "click 5 5", "frame_seq": 1, "mode": "dry-run"}]);
+    let r = command(&mut brain, &mut c, click.clone());
+    assert_eq!(r[0]["error"], json!("bad_command: stopped by the user"));
+    c.resume();
+    assert_eq!(command(&mut brain, &mut c, click)[0]["ok"], json!(true));
+}
+
+#[test]
+fn a_wait_waits_and_the_user_can_take_over_meanwhile() {
+    let (mut c, mut brain, h) = drive_session();
+    let start = std::time::Instant::now();
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "wait 120")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert!(start.elapsed().as_millis() >= 120);
+    // Quiet before c2 and at its start, then a click.
+    c.set_user_monitor(monitor(vec![vec![], vec![], vec![CLICK]]));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c2", "wait 9000"), cmd("c3", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("computer.input.nack")["cmd_ids"], json!(["c2", "c3"]));
+    let results = brain.expect("computer.command.results")["results"].clone();
+    for i in 0..2 {
+        assert_eq!(results[i]["error"], json!("bad_command: interrupted by the user"));
+    }
+    assert!(start.elapsed().as_secs() < 5 && h.posted.borrow().is_empty());
+}
+
+#[test]
+fn the_users_hand_counts_while_the_model_thinks_but_not_while_they_answer() {
+    let (mut c, mut brain, _h) = drive_session();
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    let click = |c: &mut Client<MemTransport>| {
+        c.set_user_monitor(monitor(vec![vec![CLICK]]));
+        c.poll_user().unwrap()
+    };
+    assert_eq!(click(&mut c), Decision::Ignore, "nothing was done yet");
+    command(&mut brain, &mut c, json!([cmd("c1", "press a")]));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "q1", "summary": "Send?", "countdown_s": 30.0}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(click(&mut c), Decision::Ignore, "the click on Allow");
+    c.reply_confirm("q1", true).unwrap();
+    assert_eq!(click(&mut c), Decision::Ignore, "the hand moving on");
+    std::thread::sleep(std::time::Duration::from_millis(1250));
+    assert_eq!(click(&mut c), Decision::Interrupt);
+    assert_eq!(c.takeovers, 1);
+    while !brain.idle() {}
+    let late = command(&mut brain, &mut c, json!([cmd("c2", "press b")]));
+    assert_eq!(late[0]["error"], json!("bad_command: interrupted by the user"));
+    c.send_text("go on").unwrap();
+    while !brain.idle() {}
+    assert_eq!(
+        command(&mut brain, &mut c, json!([cmd("c3", "wait 0")]))[0]["ok"],
+        json!(true)
+    );
+    // The task is over: the mouse is the user's again.
+    assert_eq!(click(&mut c), Decision::Ignore);
+}

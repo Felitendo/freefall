@@ -8,10 +8,19 @@
 //!   as the screencast so absolute pointer positions map to the stream.
 //! - GlobalShortcuts: the stop shortcut (see `monitor`).
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};
 
 pub const DESTINATION: &str = "org.freedesktop.portal.Desktop";
 pub const OBJECT: &str = "/org/freedesktop/portal/desktop";
+
+/// The desktop file's name: what portal dialogs and settings call the app.
+pub const APP_ID: &str = "freefall";
+
+/// `persist_mode`: the user's answer holds until they revoke it.
+pub const PERSIST_UNTIL_REVOKED: u32 = 2;
 
 /// ScreenCast source types.
 pub const SOURCE_MONITOR: u32 = 1;
@@ -24,6 +33,65 @@ pub const CURSOR_EMBEDDED: u32 = 2;
 
 pub fn source_type(private: bool) -> u32 {
     if private { SOURCE_WINDOW } else { SOURCE_MONITOR }
+}
+
+/// Which remembered answer a session uses. Private mode has none: the user
+/// picks the window every time.
+pub fn grant_kind(private: bool, remote: bool) -> Option<&'static str> {
+    match (private, remote) {
+        (true, _) => None,
+        (false, true) => Some("drive"),
+        (false, false) => Some("screen"),
+    }
+}
+
+/// Restore tokens the portal gave, one per kind of session, in a file only
+/// the user reads. A lost or stale one only means the dialog shows again.
+#[derive(Debug, Default, PartialEq)]
+pub struct Grants {
+    path: Option<PathBuf>,
+    tokens: BTreeMap<String, String>,
+}
+
+pub fn grants_path() -> Option<PathBuf> {
+    Some(crate::state_dir()?.join("portal-tokens"))
+}
+
+/// Throw every remembered answer away: the desktop asks again next time.
+pub fn forget_grants() {
+    if let Some(p) = grants_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+impl Grants {
+    pub fn load(path: Option<PathBuf>) -> Grants {
+        let text = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let tokens = text
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(k, t)| (k.to_string(), t.to_string()))
+            .collect();
+        Grants { path, tokens }
+    }
+
+    pub fn get(&self, kind: &str) -> Option<&str> {
+        self.tokens.get(kind).map(String::as_str)
+    }
+
+    pub fn set(&mut self, kind: &str, token: Option<String>) {
+        match token.filter(|t| !t.is_empty() && !t.contains(char::is_whitespace)) {
+            Some(t) => self.tokens.insert(kind.into(), t),
+            None => self.tokens.remove(kind),
+        };
+        let text: String = self.tokens.iter().map(|(k, t)| format!("{k} {t}\n")).collect();
+        if let Some(p) = &self.path {
+            let _ = crate::write_private(p, &text);
+        }
+    }
 }
 
 /// The Request object a portal call will answer on: the sender's unique
@@ -83,6 +151,23 @@ pub fn private_window(stream: &Stream, target: TargetBinding, frame: Option<[u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_answers_survive_a_restart_and_windows_have_none() {
+        let dir = std::env::temp_dir().join(format!("freefall-grants-{}", std::process::id()));
+        let path = Some(dir.join("portal-tokens"));
+        let mut g = Grants::load(path.clone());
+        assert_eq!(g.get("drive"), None);
+        g.set("drive", Some("t-1".into()));
+        g.set("screen", Some("t-2".into()));
+        assert_eq!(Grants::load(path.clone()).get("drive"), Some("t-1"));
+        g.set("drive", None);
+        g.set("screen", Some("bad token".into()));
+        assert_eq!(Grants::load(path).tokens.len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(grant_kind(true, false), None);
+        assert_eq!(grant_kind(false, true), Some("drive"));
+    }
 
     #[test]
     fn paths_codes_and_streams() {

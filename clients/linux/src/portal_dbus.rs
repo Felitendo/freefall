@@ -2,9 +2,8 @@
 //! (frames from PipeWire), RemoteDesktop input for drive mode, and the
 //! GlobalShortcuts stop shortcut.
 //!
-//! Never run on real Linux by its author: cross-checked from macOS. Needs a
-//! portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames, the
-//! `pipewire` feature.
+//! Needs a portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames, the
+//! `pipewire` feature. Run on KDE Plasma 6.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -12,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::Connection;
@@ -49,6 +48,15 @@ impl Portal {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
+        // Name the app before anything else, so dialogs and remembered answers
+        // belong to Freefall however it was started. Older portals lack this.
+        let _ = conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some("org.freedesktop.host.portal.Registry"),
+            "Register",
+            &(portal::APP_ID, Options::new()),
+        );
         Ok(Portal { conn, tokens: 0 })
     }
 
@@ -134,17 +142,32 @@ impl Portal {
     }
 
     /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). Shows the compositor's picker.
+    /// session). Shows the compositor's picker, unless the user let it
+    /// remember the answer. A window is picked every time: the compositor's
+    /// guess could be another app's window.
     pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
         const SC: &str = "org.freedesktop.portal.ScreenCast";
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
         let session = self.create_session(if remote { RD } else { SC })?;
         let handle = ObjectPath::from(&session);
+        let mut grants = portal::Grants::load(portal::grants_path());
+        let kind = portal::grant_kind(private, remote);
+        let saved = kind.and_then(|k| grants.get(k)).map(str::to_string);
+        // One session, one token: it goes with the devices or with the source.
+        let remember = |o: &mut Options| {
+            if kind.is_some() {
+                o.insert("persist_mode", Value::from(portal::PERSIST_UNTIL_REVOKED));
+                if let Some(t) = &saved {
+                    o.insert("restore_token", Value::from(t.clone()));
+                }
+            }
+        };
         if remote {
             let token = self.token();
             let mut o = Options::new();
             o.insert("handle_token", Value::from(token.as_str()));
             o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+            remember(&mut o);
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
         let token = self.token();
@@ -153,6 +176,9 @@ impl Portal {
         o.insert("types", Value::from(portal::source_type(private)));
         o.insert("multiple", Value::from(false));
         o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+        if !remote {
+            remember(&mut o);
+        }
         if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
             // Some backends do not offer an embedded cursor: ask without it.
             let token = self.token();
@@ -166,6 +192,14 @@ impl Portal {
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        if let Some(k) = kind {
+            // The token works once; the answer carries the next one.
+            let next = results.get("restore_token").and_then(|v| match &**v {
+                Value::Str(t) => Some(t.to_string()),
+                _ => None,
+            });
+            grants.set(k, next);
+        }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
@@ -425,11 +459,106 @@ impl Capture for PortalCapture {
 /// compositor's dialog).
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    held: Held,
+    /// Where the pointer was last put (global points).
+    pointer: Option<(f64, f64)>,
 }
+
+/// Between two events, so apps see a pointer arrive before it presses and a
+/// key go down before it goes up.
+const SETTLE: Duration = Duration::from_millis(12);
+/// A drag moves there in steps: one jump does not start a drag in most apps.
+const DRAG_STEPS: u32 = 12;
 
 impl RemoteInput {
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+        RemoteInput {
+            session,
+            held: Held::default(),
+            pointer: None,
+        }
+    }
+
+    fn motion(&self, x: f64, y: f64) -> Result<(), String> {
+        let s = &self.session;
+        let origin = s.stream.position.unwrap_or([0, 0]);
+        s.notify(
+            "NotifyPointerMotionAbsolute",
+            &(
+                ObjectPath::from(&s.handle),
+                Options::new(),
+                s.stream.node,
+                x - origin[0] as f64,
+                y - origin[1] as f64,
+            ),
+        )
+    }
+
+    fn op(&self, op: Op) -> Result<(), String> {
+        let s = &self.session;
+        let handle = ObjectPath::from(&s.handle);
+        match op {
+            Op::Motion { x, y } => {
+                let dragging = self.held.names().iter().any(|n| n.starts_with("mouse_"));
+                if let (true, Some((x0, y0))) = (dragging, self.pointer) {
+                    for i in 1..DRAG_STEPS {
+                        let f = i as f64 / DRAG_STEPS as f64;
+                        self.motion(x0 + (x - x0) * f, y0 + (y - y0) * f)?;
+                        std::thread::sleep(SETTLE);
+                    }
+                }
+                self.motion(x, y)?;
+            }
+            Op::Button { button, press } => s.notify(
+                "NotifyPointerButton",
+                &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
+            )?,
+            Op::Scroll { x_button, count } => {
+                let axis: u32 = if x_button >= 6 { 1 } else { 0 };
+                let steps = if x_button == 4 || x_button == 6 {
+                    -(count as i32)
+                } else {
+                    count as i32
+                };
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
+            }
+            Op::Key { keysym, press } => s.notify(
+                "NotifyKeyboardKeysym",
+                &(&handle, Options::new(), keysym as i32, press as u32),
+            )?,
+            Op::Sleep { ms } => {
+                std::thread::sleep(Duration::from_millis(ms));
+                return Ok(());
+            }
+        }
+        std::thread::sleep(SETTLE);
+        Ok(())
+    }
+
+    fn send(&mut self, events: &[PlannedEvent]) -> Result<(), String> {
+        for event in events {
+            for op in input::ops(std::slice::from_ref(event))? {
+                self.op(op)?;
+            }
+            self.held.apply(event);
+            if let PlannedEvent::MouseMove { x, y } = event {
+                self.pointer = Some((*x, *y));
+            }
+        }
+        Ok(())
+    }
+
+    /// Try every release even when one fails, and report the first failure.
+    fn release(&mut self, events: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
+        let names = self.held.names();
+        let mut failed = None;
+        for event in &events {
+            if let Err(err) = self.send(std::slice::from_ref(event)) {
+                failed.get_or_insert(err);
+            }
+        }
+        self.held.clear();
+        failed.map_or(Ok(names), Err)
     }
 }
 
@@ -447,101 +576,116 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
-                }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
-            }
-        }
+        // Refuse a line with an unknown key before any of it goes out.
+        input::ops(events)?;
+        self.send(events)?;
         Ok("hid-events")
+    }
+
+    fn open(&mut self, name: &str) -> Result<(), String> {
+        crate::open::open(name)
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release(self.held.release_events())
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release(self.held.let_go_events())
     }
 }
 
-// ------------------------------------------------------------------ stop shortcut
+// ------------------------------------------------------------------ shortcuts
 
-/// Bind the stop shortcut through the GlobalShortcuts portal and report its
-/// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+/// A shortcut to bind: its id, what the compositor's settings call it, and the
+/// keys to suggest (the user decides).
+#[derive(Debug, Clone, Copy)]
+pub struct Shortcut<'a> {
+    pub id: &'a str,
+    pub description: &'a str,
+    pub trigger: &'a str,
+}
+
+/// Bind shortcuts through the GlobalShortcuts portal and report them from a
+/// thread: `on(id, true)` when pressed, `on(id, false)` when let go. `on`
+/// returns false to end the thread. Returns the keys each one got; fails when
+/// the portal backend lacks shortcuts.
+pub fn bind_shortcuts(
+    wanted: &[Shortcut],
+    mut on: impl FnMut(&str, bool) -> bool + Send + 'static,
+) -> Result<Vec<(String, String)>, String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     let session = p.create_session(GS)?;
     let token = p.token();
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
-    let mut props: HashMap<&str, Value> = HashMap::new();
-    props.insert("description", Value::from("Stop Freefall (everything it is doing)"));
-    props.insert("preferred_trigger", Value::from(monitor::STOP_SHORTCUT_TRIGGER));
-    let shortcuts = vec![(monitor::STOP_SHORTCUT_ID, props)];
+    let shortcuts: Vec<(&str, HashMap<&str, Value>)> = wanted
+        .iter()
+        .map(|s| {
+            let mut props: HashMap<&str, Value> = HashMap::new();
+            props.insert("description", Value::from(s.description));
+            props.insert("preferred_trigger", Value::from(s.trigger));
+            (s.id, props)
+        })
+        .collect();
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(DESTINATION)
+        .map_err(e)?
+        .interface(GS)
+        .map_err(e)?
+        .build();
+    let signals = zbus::blocking::MessageIterator::for_match_rule(rule, &p.conn, None).map_err(e)?;
     let results = p.request(
         GS,
         "BindShortcuts",
         &token,
         &(ObjectPath::from(&session), shortcuts, "", o),
     )?;
-    // Only a shortcut the compositor bound to real keys can stop the agent.
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-    monitor::bound_trigger(&bound)?;
-    let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
-        .destination(DESTINATION)
-        .map_err(e)?
-        .path(OBJECT)
-        .map_err(e)?
-        .interface(GS)
-        .map_err(e)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .map_err(e)?;
-    let activated = proxy.receive_signal("Activated").map_err(e)?;
     std::thread::Builder::new()
-        .name("freefall-stop-shortcut".into())
+        .name("freefall-shortcuts".into())
         .spawn(move || {
             let _keep = (p, session.clone());
-            for msg in activated {
-                let Ok((handle, id, _ts, _o)) = msg
-                    .body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+            for msg in signals.flatten() {
+                let pressed = match msg.header().member().map(|m| m.as_str()) {
+                    Some("Activated") => true,
+                    Some("Deactivated") => false,
+                    _ => continue,
+                };
+                let body = msg.body();
+                let Ok((handle, id, _ts, _o)) =
+                    body.deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
                 else {
                     continue;
                 };
-                if handle != session {
-                    continue;
-                }
-                if let Some(ev) = monitor::shortcut_activated(&id)
-                    && tx.send(ev).is_err()
-                {
+                if handle == session && !on(&id, pressed) {
                     return;
                 }
             }
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
-    Ok(())
+    Ok(bound)
+}
+
+/// The stop shortcut, bound by the compositor, as the session's stop monitor.
+pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+    let stop = Shortcut {
+        id: monitor::STOP_SHORTCUT_ID,
+        description: "Stop Freefall (everything it is doing)",
+        trigger: monitor::STOP_SHORTCUT_TRIGGER,
+    };
+    let bound = bind_shortcuts(&[stop], move |id, pressed| {
+        match monitor::shortcut_activated(id).filter(|_| pressed) {
+            Some(signal) => tx.send(signal).is_ok(),
+            None => true,
+        }
+    })?;
+    // Only a shortcut the compositor bound to real keys can stop the agent.
+    monitor::bound_trigger(&bound).map(|_| ())
 }

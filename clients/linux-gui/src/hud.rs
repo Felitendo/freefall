@@ -1,0 +1,212 @@
+//! The small bar at the top of the screen: what Freefall hears and does,
+//! with a stop button, and the question it needs an answer to. It never takes
+//! the keyboard, and clicks beside it go to the app below.
+
+use rune::{AppHandle, Cx, El, Live, OverlayInput, OverlayOptions, OverlaySpec, ScreenEdge, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Spinner};
+
+use crate::controls::{DESCRIPTION, Paint};
+use crate::i18n::t;
+use crate::icons;
+use crate::ui::Ui;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Look {
+    #[default]
+    Listening,
+    Busy {
+        title: String,
+        detail: Option<String>,
+    },
+    Ask {
+        summary: String,
+        seconds: u64,
+    },
+    Done {
+        text: String,
+        good: bool,
+    },
+}
+
+pub struct Hud {
+    pub look: Look,
+    pub level: Meter,
+    pub app: Option<AppHandle<Ui>>,
+}
+
+const SIZE: (f32, f32) = (480.0, 190.0);
+
+pub fn spec() -> rune::ConfiguredOverlay<Hud> {
+    OverlaySpec {
+        name: "freefall-status",
+        size: SIZE,
+        edge: ScreenEdge::Top,
+        margin: 12.0,
+        align: rune::Align::Center,
+        inset: 0.0,
+        interactive: true,
+        view,
+    }
+    .options(OverlayOptions {
+        input: OverlayInput::Regions,
+        ..OverlayOptions::default()
+    })
+}
+
+/// How loud the user is, as five dots that grow with the voice.
+#[derive(Clone)]
+pub struct Meter([Live<f32>; 5]);
+
+const SHARES: [f32; 5] = [0.5, 0.8, 1.0, 0.75, 0.55];
+
+impl Default for Meter {
+    fn default() -> Self {
+        let m = Meter(std::array::from_fn(|_| Live::new(0.0)));
+        m.set(0.0);
+        m
+    }
+}
+
+impl Meter {
+    pub fn set(&self, level: f32) {
+        for (dot, share) in self.0.iter().zip(SHARES) {
+            dot.set(0.3 + 0.7 * (level * 1.3 * share).min(1.0));
+        }
+    }
+
+    pub fn view(&self, p: Paint) -> El {
+        let dots = self.0.iter().enumerate().map(|(i, dot)| {
+            el().key(format!("dot{i}"))
+                .size(9.0, 9.0)
+                .radius(4.5)
+                .fill(p.k.c.danger.fg)
+                .live_scale(dot)
+        });
+        row().key("meter").gap(2.0).center_y().a11y_hidden().children(dots)
+    }
+}
+
+fn press(h: &mut Hud, f: fn(&mut Ui)) {
+    if let Some(app) = &h.app {
+        app.update(move |s, _| f(s));
+    }
+}
+
+pub fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
+    let p = Paint::new(true, cx.env().scale);
+    let c = &p.k.c;
+    let copy = |title: &str, detail: Option<&str>| {
+        col()
+            .key("copy")
+            .shrink()
+            .gap(1.0)
+            .child(
+                text(title)
+                    .key("title")
+                    .font(p.k.ty.ui_medium)
+                    .color(p.text())
+                    .wrap()
+                    .max_lines(4),
+            )
+            .children(detail.map(|d| {
+                text(d)
+                    .key("detail")
+                    .font(DESCRIPTION)
+                    .color(p.muted())
+                    .wrap()
+                    .max_lines(2)
+            }))
+    };
+    let stop = || {
+        IconButton::new(&icons::STOP)
+            .variant(IconButtonVariant::Ghost)
+            .label(t("Stop"))
+            .on_press(|h: &mut Hud| press(h, Ui::stop))
+            .build(p.k)
+            .key("stop")
+    };
+    let inside = match &h.look {
+        Look::Listening => row()
+            .child(h.level.view(p))
+            .child(copy(t("Listening"), Some(t("Say what Freefall should do"))))
+            .child(stop()),
+        Look::Busy { title, detail } => row()
+            .child(Spinner::new().size(16.0).build(p.k).key("spinner"))
+            .child(copy(title, detail.as_deref()))
+            .child(stop()),
+        Look::Done { text, good } => {
+            let (glyph, tint) = if *good {
+                (&icons::CHECK, c.success.fg)
+            } else {
+                (&icons::WARNING, c.warning.fg)
+            };
+            row()
+                .child(icon(glyph, 16.0).key("glyph").color(tint).a11y_hidden())
+                .child(copy(text, None))
+                .child(
+                    Button::new(t("Open"))
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|h: &mut Hud| {
+                            if let Some(app) = &h.app {
+                                app.open();
+                            }
+                        })
+                        .build(p.k)
+                        .key("open"),
+                )
+        }
+        Look::Ask { summary, seconds } => col()
+            .child(copy(t("May Freefall do this?"), Some(summary)))
+            .child(
+                row()
+                    .key("answers")
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!("{seconds} s"))
+                            .key("left")
+                            .font(p.k.ty.small)
+                            .color(p.faint())
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new(t("No"))
+                            .on_press(|h: &mut Hud| press(h, |s| s.answer(false)))
+                            .build(p.k)
+                            .key("no"),
+                    )
+                    .child(
+                        Button::new(t("Allow"))
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|h: &mut Hud| press(h, |s| s.answer(true)))
+                            .build(p.k)
+                            .key("yes"),
+                    ),
+            )
+            .min_w(300.0),
+    };
+    let pill = inside
+        .key("pill")
+        .hit()
+        .role("status")
+        .label("Freefall")
+        .max_w(SIZE.0 - 24.0)
+        .min_h(44.0)
+        .px(14.0)
+        .py(9.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(c.bg_base)
+        .border(p.hair, c.border_strong);
+    let pill = if matches!(h.look, Look::Ask { .. }) {
+        pill
+    } else {
+        pill.center_y()
+    };
+    row()
+        .key("hud")
+        .w_full()
+        .h_full()
+        .justify_center()
+        .child(col().key("top").child(pill))
+}

@@ -106,6 +106,25 @@ impl DbusSource {
         }
         out
     }
+
+    /// The applications with at least one window, with a name to show.
+    pub fn windowed_apps(&mut self) -> Vec<crate::RunningApp> {
+        let mut out = Vec::new();
+        for app in self.apps().unwrap_or_default() {
+            let Some(pid) = self.pid(&app.bus) else { continue };
+            if self.children(&app).map_or(true, |c| c.is_empty()) {
+                continue;
+            }
+            let name = self.prop::<String>(&app.bus, &app.path, ACCESSIBLE, "Name").ok();
+            let name = name
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| crate::proc::names(pid).into_iter().next());
+            if let Some(name) = name {
+                out.push(crate::RunningApp { pid, name });
+            }
+        }
+        out
+    }
 }
 
 impl Source for DbusSource {

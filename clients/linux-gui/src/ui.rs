@@ -1,0 +1,979 @@
+//! The window's state, what its buttons do, and what the engine reports.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use freefall_client_core::protocol::Mode;
+use freefall_client_core::session::Step;
+use freefall_linux::RunningApp;
+use freefall_linux::engine::{Cmd, Engine, Event, Settings};
+use rune::{AppHandle, OverlayHandle, TextEdit};
+
+use crate::brain::{self, Brain};
+use crate::config::{Config, PROVIDERS};
+use crate::desktop::Keys;
+use crate::hud::{Hud, Look, Meter};
+use crate::i18n::{t, tf};
+use crate::{keys, steps};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Pane {
+    #[default]
+    Chat,
+    Model,
+    Voice,
+    Control,
+}
+
+impl Pane {
+    pub const ALL: [Pane; 4] = [Pane::Chat, Pane::Model, Pane::Voice, Pane::Control];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Pane::Chat => t("Tasks"),
+            Pane::Model => t("Model"),
+            Pane::Voice => t("Voice"),
+            Pane::Control => t("Control"),
+        }
+    }
+}
+
+/// One entry of the conversation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    You(String),
+    Said(String),
+    /// What it did. `error` is None while it runs and when it worked.
+    Step {
+        what: String,
+        done: bool,
+        error: Option<String>,
+    },
+    Note(String),
+    Problem(String),
+}
+
+/// A question only the user may answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    pub id: String,
+    pub summary: String,
+    pub until: Instant,
+}
+
+impl Question {
+    pub fn seconds(&self) -> u64 {
+        self.until
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64()
+            .ceil() as u64
+    }
+}
+
+/// How the last key press on "talk" goes on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Talk {
+    Off,
+    /// Since when the key or button is held.
+    Held(Instant),
+    /// A tap started it; the next one ends it.
+    Latched,
+}
+
+/// A press shorter than this is a tap: it keeps listening.
+const TAP: Duration = Duration::from_millis(350);
+/// How long the status bar shows a finished task.
+const LINGER: Duration = Duration::from_secs(7);
+const KEEP_ITEMS: usize = 300;
+
+/// The running app around the state: none in pictures and tests.
+#[derive(Clone)]
+pub struct Host {
+    pub app: AppHandle<Ui>,
+    pub engine: Engine,
+    pub brain: Brain,
+    pub hud: OverlayHandle<Hud>,
+}
+
+pub struct Ui {
+    pub cfg: Config,
+    pub pane: Pane,
+    /// The select that is open.
+    pub open: Option<&'static str>,
+    pub ask: TextEdit,
+    pub model: TextEdit,
+    pub key: TextEdit,
+    pub items: Vec<Item>,
+    /// The brain's one-word state.
+    pub label: String,
+    /// Tasks it works on, and whether a request is on its way to it.
+    pub active: BTreeSet<String>,
+    pub asked: bool,
+    pub connecting: bool,
+    pub talk: Talk,
+    pub level: Meter,
+    pub question: Option<Question>,
+    pub brain: brain::State,
+    pub apps: Vec<RunningApp>,
+    pub app: Option<RunningApp>,
+    pub looking: bool,
+    /// Providers whose key is there.
+    pub stored: BTreeSet<&'static str>,
+    /// The Claude and ChatGPT sign-ins (`brain::plans`); none while looking.
+    pub plans: Option<BTreeMap<String, String>>,
+    pub keys: Keys,
+    pub speech: Vec<String>,
+    /// The speech model that downloads, and how far it is.
+    pub download: Option<(String, f32)>,
+    /// Esc twice and taking over work (the `input` group).
+    pub takeover: bool,
+    /// The consent question is on screen.
+    pub consent: bool,
+    pub error: Option<String>,
+    pub tray: bool,
+    pub host: Option<Host>,
+    /// The logo for the sidebar, and the cache that keeps it.
+    pub logo: Option<rune::Image>,
+    pub images: Option<rune::ImageCache>,
+    /// Counts what the status bar showed, so an old timer hides nothing new.
+    shown: u64,
+}
+
+/// Providers whose key is in the password store or the environment.
+fn stored_keys() -> BTreeSet<&'static str> {
+    PROVIDERS
+        .iter()
+        .filter(|p| p.key.is_some_and(keys::available))
+        .map(|p| p.name)
+        .collect()
+}
+
+impl Ui {
+    pub fn new(cfg: Config, host: Option<Host>) -> Ui {
+        Ui {
+            model: TextEdit::new(cfg.model()),
+            cfg,
+            pane: Pane::Chat,
+            open: None,
+            ask: TextEdit::default(),
+            key: TextEdit::default(),
+            items: Vec::new(),
+            label: String::new(),
+            active: BTreeSet::new(),
+            asked: false,
+            connecting: false,
+            talk: Talk::Off,
+            level: Meter::default(),
+            question: None,
+            brain: brain::State::Off,
+            apps: Vec::new(),
+            app: None,
+            looking: false,
+            stored: BTreeSet::new(),
+            plans: None,
+            keys: Keys::default(),
+            speech: Vec::new(),
+            download: None,
+            takeover: false,
+            consent: false,
+            error: None,
+            tray: false,
+            host,
+            logo: None,
+            images: None,
+            shown: 0,
+        }
+    }
+
+    /// Run `f` after a while, on the window's thread.
+    fn later(&self, wait: Duration, f: impl FnOnce(&mut Ui) + Send + 'static) {
+        if let Some(h) = &self.host {
+            let app = h.app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(wait);
+                app.update(move |s, _| f(s));
+            });
+        }
+    }
+
+    /// Run `work` off the window's thread and `then` back on it.
+    fn background<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut Ui, T) + Send + 'static,
+    ) {
+        if let Some(h) = &self.host {
+            let app = h.app.clone();
+            std::thread::spawn(move || {
+                let out = work();
+                app.update(move |s, _| then(s, out));
+            });
+        }
+    }
+
+    /// What every start looks up in the background.
+    pub fn begin(&mut self) {
+        self.background(brain::speech_ready, |s, ready| s.speech = ready);
+        self.start_brain();
+        // A sign-in that is there already beats a demo or a missing key.
+        self.background(
+            || (stored_keys(), brain::plans()),
+            |s, (stored, plans)| {
+                s.stored = stored;
+                s.plans = Some(plans);
+                if let Some(name) = s.better_provider() {
+                    s.choose_provider(name);
+                }
+            },
+        );
+        if self.cfg.effective_mode() == Mode::Background {
+            self.find_apps();
+        }
+    }
+
+    fn refresh_keys(&self) {
+        self.background(stored_keys, |s, stored| s.stored = stored);
+    }
+
+    pub fn check_plans(&mut self) {
+        self.plans = None;
+        self.background(brain::plans, |s, plans| s.plans = Some(plans));
+    }
+
+    fn signed_in(&self, vendor: &str) -> bool {
+        self.plans
+            .as_ref()
+            .and_then(|p| p.get(vendor))
+            .is_some_and(|s| s == "ready")
+    }
+
+    /// The sign-in to use instead of a choice that can not work: the demo, a
+    /// model without its key, or a program nobody is signed in with.
+    fn better_provider(&self) -> Option<&'static str> {
+        let now = self.cfg.provider();
+        let works = match now.vendor {
+            "fake" => false,
+            v if self.cfg.plan() => self.signed_in(v),
+            _ => now.key.is_none() || self.stored.contains(now.name),
+        };
+        if works || !self.items.is_empty() {
+            return None;
+        }
+        PROVIDERS.iter().find(|p| self.signed_in(p.vendor)).map(|p| p.name)
+    }
+
+    // ------------------------------------------------------------ settings
+
+    fn save(&mut self) {
+        if let Err(e) = self.cfg.save() {
+            self.error = Some(e);
+        }
+    }
+
+    fn start_brain(&self) {
+        if let Some(h) = &self.host {
+            h.brain.run(&self.cfg);
+        }
+    }
+
+    pub fn restart_brain(&mut self) {
+        self.stop();
+        self.start_brain();
+    }
+
+    pub fn brain_changed(&mut self, state: brain::State) {
+        if let brain::State::Failed(why) = &state {
+            self.error = Some(tf("The brain did not start: {}", why));
+            self.settle();
+        }
+        self.brain = state;
+        self.send_settings();
+    }
+
+    fn send_settings(&self) {
+        if let (Some(h), brain::State::Starting { url } | brain::State::Ready { url }) = (&self.host, &self.brain) {
+            h.engine.send(Cmd::Settings(Settings {
+                brain: url.clone(),
+                mode: self.cfg.effective_mode(),
+                app: self.app.clone(),
+                drive_consent: self.cfg.drive_consent,
+                stop_shortcut: self.keys.stop.is_some(),
+            }));
+        }
+    }
+
+    pub fn choose_provider(&mut self, name: &str) {
+        self.cfg.provider = name.to_string();
+        self.model = TextEdit::new(self.cfg.model());
+        self.key = TextEdit::default();
+        self.save();
+        self.restart_brain();
+    }
+
+    pub fn save_model(&mut self) {
+        let model = self.model.text.as_str().trim().to_string();
+        if model != self.cfg.model() {
+            self.cfg.models.insert(self.cfg.provider.clone(), model);
+            self.model = TextEdit::new(self.cfg.model());
+            self.save();
+            self.restart_brain();
+        }
+    }
+
+    pub fn save_key(&mut self) {
+        let typed = std::mem::take(&mut self.key).text.as_str().trim().to_string();
+        let Some(account) = self.cfg.provider().key.filter(|_| !typed.is_empty()) else {
+            return;
+        };
+        self.background(move || keys::write(account, &typed), Ui::key_changed);
+    }
+
+    pub fn delete_key(&mut self) {
+        if let Some(account) = self.cfg.provider().key {
+            self.background(move || keys::delete(account), Ui::key_changed);
+        }
+    }
+
+    fn key_changed(&mut self, done: Result<(), String>) {
+        match done {
+            Ok(()) => {
+                self.refresh_keys();
+                self.restart_brain();
+            }
+            Err(e) => self.error = Some(format!("{}: {e}", t("The password store did not open"))),
+        }
+    }
+
+    pub fn choose_mode(&mut self, mode: Mode) {
+        self.cfg.mode = mode;
+        self.consent = mode == Mode::Drive && !self.cfg.drive_consent;
+        self.save();
+        self.send_settings();
+        if self.cfg.effective_mode() == Mode::Background {
+            self.find_apps();
+        }
+    }
+
+    pub fn toggle_consent(&mut self) {
+        self.allow_drive(!self.cfg.drive_consent);
+    }
+
+    pub fn allow_drive(&mut self, allowed: bool) {
+        self.cfg.drive_consent = allowed;
+        self.consent = false;
+        if !allowed {
+            if self.cfg.mode == Mode::Drive {
+                self.cfg.mode = Mode::DryRun;
+                self.stop();
+            }
+            // The desktop forgets it too and asks again next time.
+            freefall_linux::portal::forget_grants();
+        }
+        self.save();
+        self.send_settings();
+    }
+
+    pub fn find_apps(&mut self) {
+        self.looking = true;
+        let look = || {
+            let first = freefall_linux::running_apps();
+            // Turning accessibility on makes apps show up, a little later.
+            std::thread::sleep(Duration::from_millis(1500));
+            freefall_linux::running_apps().or(first)
+        };
+        self.background(look, |s, found| {
+            s.looking = false;
+            match found {
+                Ok(apps) => {
+                    s.apps = apps;
+                    if !s.app.as_ref().is_some_and(|a| s.apps.contains(a)) {
+                        s.app = None;
+                        s.send_settings();
+                    }
+                }
+                Err(e) => s.error = Some(e),
+            }
+        });
+    }
+
+    pub fn choose_app(&mut self, pid: &str) {
+        self.app = self.apps.iter().find(|a| a.pid.to_string() == pid).cloned();
+        self.send_settings();
+    }
+
+    pub fn choose_speech(&mut self, id: &str) {
+        self.cfg.speech = id.to_string();
+        self.save();
+        self.restart_brain();
+    }
+
+    pub fn choose_language(&mut self, code: &str) {
+        self.cfg.language = code.to_string();
+        self.save();
+        self.restart_brain();
+    }
+
+    pub fn install_speech(&mut self) {
+        let Some(h) = self.host.clone().filter(|_| self.download.is_none()) else {
+            return;
+        };
+        let id = self.cfg.speech.clone();
+        self.download = Some((id.clone(), 0.0));
+        let progress = move |p: f32| {
+            h.app.update(move |s, _| {
+                if let Some((_, at)) = s.download.as_mut() {
+                    *at = p;
+                }
+            });
+        };
+        self.background(
+            move || (brain::install_speech(&id, progress), brain::speech_ready()),
+            |s, (done, ready)| {
+                s.download = None;
+                s.speech = ready;
+                match done {
+                    Ok(()) => s.restart_brain(),
+                    Err(e) => s.error = Some(tf("The download failed: {}", &e)),
+                }
+            },
+        );
+    }
+
+    /// Push to talk has a model to turn it into text.
+    pub fn speech_usable(&self) -> bool {
+        if self.cfg.speech == crate::config::SPEECH_CLOUD {
+            self.stored.contains("OpenAI")
+        } else {
+            self.speech.contains(&self.cfg.speech)
+        }
+    }
+
+    pub fn keys_bound(&mut self, keys: Keys) {
+        self.keys = keys;
+        self.send_settings();
+    }
+
+    // ------------------------------------------------------------ requests
+
+    pub fn busy(&self) -> bool {
+        self.asked || self.connecting || !self.active.is_empty()
+    }
+
+    /// Whether a request can go out, and what the user must do first.
+    fn ready(&mut self) -> bool {
+        match self.cfg.effective_mode() {
+            Mode::Background if self.app.is_none() => {
+                self.error = Some(t("First pick the app Freefall may work in.").into());
+                self.pane = Pane::Chat;
+            }
+            Mode::Drive if !self.cfg.drive_consent => {
+                self.consent = true;
+                self.pane = Pane::Chat;
+            }
+            _ => match &self.brain {
+                brain::State::Failed(_) | brain::State::Off => {
+                    self.start_brain();
+                    self.error =
+                        Some(t("Freefall was not running and starts again. Try once more in a moment.").into());
+                }
+                _ => return true,
+            },
+        }
+        if let Some(h) = &self.host {
+            h.app.open();
+        }
+        false
+    }
+
+    pub fn submit(&mut self) {
+        let text = self.ask.text.as_str().trim().to_string();
+        if text.is_empty() || !self.ready() {
+            return;
+        }
+        self.ask = TextEdit::default();
+        self.error = None;
+        self.push(Item::You(text.clone()));
+        self.asked = true;
+        if let Some(h) = &self.host {
+            h.engine.send(Cmd::Ask(text));
+        }
+        self.show_hud(Look::Busy {
+            title: t("Thinking").into(),
+            detail: None,
+        });
+        self.step_aside();
+    }
+
+    /// In whole-desktop mode the window goes away while it works: Freefall
+    /// must not be able to click its own settings.
+    fn step_aside(&self) {
+        if let Some(h) = &self.host
+            && self.cfg.effective_mode() == Mode::Drive
+            && self.tray
+        {
+            h.app.close();
+        }
+    }
+
+    pub fn talk_pressed(&mut self) {
+        match self.talk {
+            Talk::Off => {
+                if !self.speech_usable() {
+                    self.error = Some(t("Voice needs a speech model first. Download one here.").into());
+                    self.pane = Pane::Voice;
+                    if let Some(h) = &self.host {
+                        h.app.open();
+                    }
+                    return;
+                }
+                if !self.ready() {
+                    return;
+                }
+                self.error = None;
+                self.talk = Talk::Held(Instant::now());
+                if let Some(h) = &self.host {
+                    h.engine.send(Cmd::TalkStart);
+                }
+                self.show_hud(Look::Listening);
+            }
+            Talk::Latched => self.end_talk(),
+            Talk::Held(_) => {} // key repeat
+        }
+    }
+
+    pub fn talk_released(&mut self) {
+        match self.talk {
+            Talk::Held(since) if since.elapsed() < TAP => self.talk = Talk::Latched,
+            Talk::Held(_) => self.end_talk(),
+            _ => {}
+        }
+    }
+
+    /// The button in the window: one click starts, the next one ends.
+    pub fn talk_clicked(&mut self) {
+        self.talk_pressed();
+        if matches!(self.talk, Talk::Held(_)) {
+            self.talk = Talk::Latched;
+        }
+    }
+
+    fn end_talk(&mut self) {
+        self.talk = Talk::Off;
+        self.asked = true;
+        if let Some(h) = &self.host {
+            h.engine.send(Cmd::TalkStop);
+        }
+        self.show_hud(Look::Busy {
+            title: t("Understanding").into(),
+            detail: None,
+        });
+        self.step_aside();
+    }
+
+    pub fn stop(&mut self) {
+        let was_busy = self.busy() || self.talk != Talk::Off;
+        if let Some(h) = &self.host {
+            h.engine.stop();
+        }
+        if was_busy {
+            self.settle();
+            self.push(Item::Note(t("Stopped").into()));
+            self.linger(Look::Done {
+                text: t("Stopped").into(),
+                good: false,
+            });
+        }
+    }
+
+    /// Nothing runs any more.
+    fn settle(&mut self) {
+        self.active.clear();
+        self.asked = false;
+        self.connecting = false;
+        self.question = None;
+        self.talk = Talk::Off;
+        self.level.set(0.0);
+        for i in &mut self.items {
+            if let Item::Step { done, .. } = i {
+                *done = true;
+            }
+        }
+    }
+
+    pub fn answer(&mut self, approved: bool) {
+        let Some(q) = self.question.take() else { return };
+        if let Some(h) = &self.host {
+            h.engine.send(Cmd::Confirm { id: q.id, approved });
+        }
+        let word = if approved {
+            tf("Allowed: {}", &q.summary)
+        } else {
+            tf("Not allowed: {}", &q.summary)
+        };
+        self.push(Item::Note(word));
+        self.show_hud(Look::Busy {
+            title: t("Working").into(),
+            detail: None,
+        });
+    }
+
+    fn push(&mut self, item: Item) {
+        self.items.push(item);
+        if self.items.len() > KEEP_ITEMS {
+            self.items.drain(..self.items.len() - KEEP_ITEMS);
+        }
+    }
+
+    // ------------------------------------------------------------ the engine
+
+    pub fn event(&mut self, e: Event) {
+        match e {
+            Event::Connecting => {
+                self.connecting = true;
+                self.show_hud(Look::Busy {
+                    title: t("Connecting").into(),
+                    detail: Some(t("Your desktop may ask you").into()),
+                });
+            }
+            Event::Connected => {
+                self.connecting = false;
+                self.show_hud(Look::Busy {
+                    title: t("Thinking").into(),
+                    detail: None,
+                });
+            }
+            Event::Disconnected => {
+                self.active.clear();
+                self.connecting = false;
+                self.question = None;
+            }
+            Event::Recording(true) => {}
+            Event::Recording(false) => {
+                self.level.set(0.0);
+                if self.talk != Talk::Off {
+                    // The two minutes are over.
+                    self.talk = Talk::Off;
+                    self.asked = true;
+                }
+            }
+            Event::TooShort => {
+                self.asked = false;
+                self.linger(Look::Done {
+                    text: t("That was too short. Hold the keys while you speak.").into(),
+                    good: false,
+                });
+            }
+            Event::Level(l) => self.level.set(l),
+            Event::Label(l) => self.label = l,
+            Event::Task { id, state, title, note } => self.task(id, &state, title, note),
+            Event::Say(text) => {
+                self.show_hud(Look::Busy {
+                    title: t("Working").into(),
+                    detail: Some(text.clone()),
+                });
+                self.push(Item::Said(text));
+            }
+            // A step still on its way after a stop is refused, not news.
+            Event::Step(Step::Start { .. }) if !self.busy() => {}
+            Event::Step(Step::Start { line, .. }) => {
+                if let Some(what) = steps::describe(&line) {
+                    self.show_hud(Look::Busy {
+                        title: t("Working").into(),
+                        detail: Some(what.clone()),
+                    });
+                    self.push(Item::Step {
+                        what,
+                        done: false,
+                        error: None,
+                    });
+                }
+            }
+            Event::Step(Step::End { line, error }) => {
+                let what = steps::describe(&line);
+                let open = self.items.iter_mut().rev().find_map(|i| match i {
+                    Item::Step {
+                        what: w,
+                        done,
+                        error: e,
+                    } if !*done && Some(&*w) == what.as_ref() => Some((done, e)),
+                    _ => None,
+                });
+                if let Some((done, e)) = open {
+                    *done = true;
+                    *e = error.map(|e| steps::reason(&e));
+                }
+            }
+            Event::Confirm { id, summary, seconds } => {
+                let wait = Duration::try_from_secs_f64(seconds).unwrap_or_default();
+                self.question = Some(Question {
+                    id,
+                    summary,
+                    until: Instant::now() + wait,
+                });
+                self.ask_user();
+            }
+            Event::Error(text) => {
+                self.asked = false;
+                self.connecting = false;
+                let text = problem(&text);
+                self.push(Item::Problem(text.clone()));
+                self.linger(Look::Done { text, good: false });
+            }
+            Event::Stopped => {
+                if self.busy() {
+                    self.settle();
+                    self.push(Item::Note(t("Stopped").into()));
+                }
+                self.linger(Look::Done {
+                    text: t("Stopped").into(),
+                    good: false,
+                });
+            }
+            Event::TookOver => {
+                self.settle();
+                self.push(Item::Note(t("You took over, so Freefall let go.").into()));
+                self.linger(Look::Done {
+                    text: t("You took over, so Freefall let go.").into(),
+                    good: false,
+                });
+            }
+        }
+    }
+
+    fn task(&mut self, id: String, state: &str, title: String, note: Option<String>) {
+        self.asked = false;
+        if matches!(state, "active" | "queued") {
+            // A spoken request shows up here for the first time.
+            let last = self.items.iter().rev().find_map(|i| match i {
+                Item::You(text) => Some(text),
+                _ => None,
+            });
+            if self.active.insert(id) && last != Some(&title) && !title.trim().is_empty() {
+                self.push(Item::You(title));
+            }
+            return;
+        }
+        if !self.active.remove(&id) || !self.active.is_empty() {
+            return;
+        }
+        self.question = None;
+        let after = self
+            .items
+            .iter()
+            .rposition(|i| matches!(i, Item::You(_)))
+            .map_or(0, |i| i + 1);
+        // The answer comes as a note; one word of the brain's own is none,
+        // and what it said aloud shows already.
+        let answer = note.filter(|n| state == "done" && !["done", "asked", "answered"].contains(&n.as_str()));
+        if let Some(text) = answer {
+            let spoken: Vec<&str> = self.items[after..]
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Said(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if !spoken.join(" ").contains(&text) {
+                self.push(Item::Said(text));
+            }
+        }
+        let said = self.items[after..].iter().rev().find_map(|i| match i {
+            Item::Said(text) => Some(text.clone()),
+            _ => None,
+        });
+        let trouble = self.items[after..]
+            .iter()
+            .any(|i| matches!(i, Item::Problem(_) | Item::Note(_)));
+        if state == "done" && said.is_none() {
+            self.push(Item::Note(t("Done").into()));
+        }
+        // A stop or a problem already shows why it ended.
+        if state == "done" || !trouble {
+            let word = if state == "done" { t("Done") } else { t("Stopped") };
+            self.linger(Look::Done {
+                text: said.unwrap_or_else(|| word.into()),
+                good: state == "done",
+            });
+        }
+    }
+
+    // ------------------------------------------------------------ the status bar
+
+    fn show_hud(&mut self, look: Look) {
+        self.shown += 1;
+        // A question stays until it is answered.
+        if self.question.is_some() && !matches!(look, Look::Ask { .. }) {
+            return;
+        }
+        if let Some(h) = &self.host {
+            h.hud.update(move |s, _| s.look = look);
+            h.hud.show();
+        }
+    }
+
+    /// Show how it ended, for a while.
+    fn linger(&mut self, look: Look) {
+        self.show_hud(look);
+        let mine = self.shown;
+        self.later(LINGER, move |s| {
+            if s.shown == mine
+                && let Some(h) = &s.host
+            {
+                h.hud.hide();
+            }
+        });
+    }
+
+    /// The question with its countdown, once a second.
+    fn ask_user(&mut self) {
+        let Some(q) = &self.question else { return };
+        let left = q.seconds();
+        if left == 0 {
+            self.question = None;
+            self.push(Item::Note(t("No answer in time, so Freefall left it.").into()));
+            self.show_hud(Look::Busy {
+                title: t("Thinking").into(),
+                detail: None,
+            });
+            return;
+        }
+        let (id, look) = (
+            q.id.clone(),
+            Look::Ask {
+                summary: q.summary.clone(),
+                seconds: left,
+            },
+        );
+        self.show_hud(look);
+        self.later(Duration::from_secs(1), move |s| {
+            if s.question.as_ref().is_some_and(|q| q.id == id) {
+                s.ask_user();
+            }
+        });
+    }
+}
+
+/// The messages people meet most, in their words.
+fn problem(text: &str) -> String {
+    match text {
+        "the user cancelled the portal dialog" => {
+            t("You did not share the screen, so Freefall could not start.").into()
+        }
+        "No speech heard" => t("No speech heard").into(),
+        "not set up yet" => t("Freefall is still starting. Try again in a moment.").into(),
+        _ => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ui() -> Ui {
+        crate::i18n::set_language("en");
+        let mut ui = Ui::new(Config::default(), None);
+        ui.brain = brain::State::Ready { url: String::new() };
+        ui.speech = vec![ui.cfg.speech.clone()];
+        ui
+    }
+
+    fn task(id: &str, state: &str, title: &str) -> Event {
+        Event::Task {
+            id: id.into(),
+            state: state.into(),
+            title: title.into(),
+            note: (state == "done").then(|| "Here it is, with the answer".into()),
+        }
+    }
+
+    #[test]
+    fn a_typed_and_a_spoken_task_each_show_once() {
+        let mut s = ui();
+        s.ask = TextEdit::new("open the mail");
+        s.submit();
+        assert!(s.busy() && s.ask.text.is_empty());
+        s.event(task("1", "active", "open the mail"));
+        s.event(Event::Step(Step::Start {
+            line: "click 1 2".into(),
+            at: None,
+        }));
+        s.event(Event::Step(Step::End {
+            line: "click 1 2".into(),
+            error: Some("stale_target".into()),
+        }));
+        s.event(Event::Say("Here it is".into()));
+        s.event(task("1", "done", "open the mail"));
+        assert!(!s.busy());
+        s.talk_pressed();
+        s.talk = Talk::Held(Instant::now() - TAP * 2);
+        s.talk_released();
+        assert!(s.busy() && s.talk == Talk::Off);
+        s.event(task("2", "active", "now close it"));
+        assert_eq!(
+            s.items,
+            [
+                Item::You("open the mail".into()),
+                Item::Step {
+                    what: "Click".into(),
+                    done: true,
+                    error: Some("that element is gone".into())
+                },
+                Item::Said("Here it is".into()),
+                Item::Said("Here it is, with the answer".into()),
+                Item::You("now close it".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tap_keeps_listening_until_the_next_one() {
+        let mut s = ui();
+        s.talk_pressed();
+        s.talk_released();
+        assert_eq!(s.talk, Talk::Latched);
+        s.talk_pressed();
+        assert_eq!(s.talk, Talk::Off);
+        s.talk_released();
+        assert_eq!(s.talk, Talk::Off);
+        s.speech.clear();
+        s.talk_pressed();
+        assert!(s.talk == Talk::Off && s.pane == Pane::Voice);
+    }
+
+    #[test]
+    fn drive_needs_consent_and_background_an_app() {
+        let mut s = ui();
+        s.cfg.provider = "OpenAI".into();
+        s.ask = TextEdit::new("x");
+        s.cfg.mode = Mode::Drive;
+        s.submit();
+        assert!(s.consent && s.items.is_empty());
+        s.cfg.mode = Mode::Background;
+        s.submit();
+        assert!(s.error.is_some() && s.items.is_empty());
+        s.app = Some(RunningApp {
+            pid: 1,
+            name: "KCalc".into(),
+        });
+        s.submit();
+        assert_eq!(s.items.len(), 1);
+    }
+
+    #[test]
+    fn a_sign_in_replaces_only_what_can_not_work() {
+        let mut u = ui();
+        u.plans = Some([("claude-code".to_string(), "ready".to_string())].into());
+        assert_eq!(u.better_provider(), Some("Claude"), "the demo");
+        u.cfg.provider = "Anthropic".into();
+        assert_eq!(u.better_provider(), Some("Claude"), "no key");
+        u.stored = ["Anthropic"].into();
+        assert_eq!(u.better_provider(), None);
+        u.cfg.provider = "ChatGPT".into();
+        assert_eq!(u.better_provider(), Some("Claude"), "not signed in there");
+        u.cfg.provider = "Ollama".into();
+        assert_eq!(u.better_provider(), None);
+        u.plans = None;
+        u.cfg.provider = "Demo".into();
+        assert_eq!(u.better_provider(), None, "nobody is signed in");
+    }
+}
