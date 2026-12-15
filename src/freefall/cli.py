@@ -47,6 +47,7 @@ def _config_from_args(args) -> Config:
         "pointer": getattr(args, "pointer", None),
         "allow_enter": getattr(args, "allow_enter", None),
         "conversation": getattr(args, "conversation", None),
+        "memory": getattr(args, "memory", None),
     }
     cfg = load_config(getattr(args, "config", None), overrides)
     from .audio.stt import normalize_language
@@ -1276,6 +1277,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="hands-free talk: what is said while a task runs takes its place",
     )
+    serve.add_argument(
+        "--memory",
+        action="store_true",
+        default=None,
+        help="learn: keep short facts about you and this computer for later tasks (see `freefall memory`)",
+    )
     serve.set_defaults(func=cmd_serve)
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
@@ -1305,6 +1312,15 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+    memory = sub.add_parser("memory", help="what Freefall learned: show it, forget one fact or everything")
+    memory.add_argument("--config", help="TOML config path")
+    memory.add_argument("--json", action="store_true", help="one JSON object (the desktop window reads it)")
+    msub = memory.add_subparsers(dest="memory_cmd")
+    msub.add_parser("list", help="show it (the default)")
+    mf = msub.add_parser("forget", help="forget one fact, given as listed")
+    mf.add_argument("text")
+    msub.add_parser("clear", help="forget everything")
+    memory.set_defaults(func=cmd_memory)
     return p
 
 
@@ -1323,6 +1339,28 @@ def _running_apps() -> list[tuple[str, str]]:
         if shown and url is not None:
             out.append((str(url.lastPathComponent()), str(shown)))
     return out
+
+
+def cmd_memory(args) -> int:
+    from .memory import Memory
+
+    store = Memory.in_data_dir(_config_from_args(args).data_dir)
+    ok = True
+    if args.memory_cmd == "forget":
+        ok = store.forget(args.text)
+    elif args.memory_cmd == "clear":
+        store.clear()
+    if args.json:
+        print(json.dumps({"facts": store.facts(), "tasks": [q for q, _ in store.tasks()]}))
+    elif not ok:
+        print("no such fact")
+    else:
+        for fact in store.facts():
+            print(f"- {fact}")
+        for request, result in store.tasks():
+            print(f"- asked: {request} ({result})")
+        print(f"(stored in {store.path})")
+    return 0 if ok else 1
 
 
 def cmd_notes(args) -> int:

@@ -14,11 +14,15 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import Callable, TextIO, Protocol
+
+from PIL import Image
 
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
 from ..act.mapping import Mapping
+from ..capture.gate import diff_score, thumbnail
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -70,6 +74,33 @@ def moves_focus(cmd: Command) -> bool:
     # Every press but plain modifiers: arrows move through a list or a
     # dialog's buttons, Escape closes a sheet, Cmd+N opens a window.
     return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
+
+
+# How long the app menu takes to open, and its search to find something.
+LAUNCHER_OPENS_S = 0.7
+LAUNCHER_SEARCHES_S = 1.0
+# The longest wait for the menu itself, for an app's window, and for that
+# window to stop changing once it is there.
+LAUNCHER_SHOWS_S = 2.5
+APP_STARTS_S = 6.0
+WINDOW_RESTS_S = 3.0
+# Mean difference of two small grey pictures (0..255).
+WINDOW_CHANGE = 2.0
+REST_CHANGE = 0.6
+# The Super or Windows key alone, Spotlight, and the usual "run" shortcuts.
+LAUNCHER_KEYS = frozenset(
+    map(frozenset, ({"cmd"}, {"cmd", "space"}, {"option", "space"}, {"option", "f2"}, {"cmd", "r"}))
+)
+
+
+def _small(frame: Frame | None):
+    if frame is None:
+        return None
+    try:
+        with Image.open(BytesIO(frame.jpeg)) as img:
+            return thumbnail(img)
+    except OSError:  # a broken picture must not end the task
+        return None
 
 
 @dataclass
@@ -275,6 +306,12 @@ class Brain:
         self.hints: list[str] = []
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
+        self.memory = None  # memory.Memory; None: `remember` is refused
+        # Starting an app takes a while: its name, or the search it is typed
+        # into, must be there before the next line or picture (see _launched).
+        self._launcher_t: float | None = None  # when the app menu or search opened
+        self._typed_t: float | None = None  # the last typing into it
+        self._launch: tuple[Frame | None, float] | None = None  # picture before it, longest wait
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
@@ -730,6 +767,14 @@ class Brain:
                 assessment.cancel()  # each line the pointer returns is gated on its own
             await self._point(cmd, timing, frame)
             return
+        if cmd.verb in ("remember", "forget"):
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "allow"
+            self.confirmed.append(f"{cmd.verb} ({self._learn(cmd)})")
+            self._finish_timing(timing)
+            return
         if cmd.verb == "note":
             self.tasks.note(cmd.args["text"])
         elif cmd.verb == "task":
@@ -784,8 +829,12 @@ class Brain:
             self._not_run(cmd)  # the planned focus never happened
             self._stop_on_refused(cmd, f"{cmd.verb} denied")  # after the let-go above, which a stop would skip
             return
+        before = self.ring.newest()
+        await self._launcher_ready(cmd)
         res = await self.executor.execute(cmd, frame)
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
+        if res.error is None:
+            self._launched(cmd, before)
         if moves_focus(cmd):
             self._note_focus_moved()
         if mouse and res.error is None:
@@ -1026,6 +1075,7 @@ class Brain:
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
+            background=self.cfg.background,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
@@ -1178,7 +1228,7 @@ class Brain:
     def _asked(self) -> bool:
         """This turn said something and did nothing else: no action, no wait,
         no pointing or inspecting, no done."""
-        return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
+        return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task", "remember", "forget"}
 
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
@@ -1263,7 +1313,73 @@ class Brain:
     async def _settle(self) -> None:
         """Wait (bounded) until the screen shows a reaction to our last action."""
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
+            launch, self._launch = self._launch, None
+            if launch is not None:
+                await self._wait_for_window(*launch)
+                return
             await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
+
+    def _learn(self, cmd: Command) -> str:
+        if self.memory is None:
+            return "error: memory is off"
+        try:
+            if cmd.verb == "forget":
+                return "ok" if self.memory.forget(cmd.args["text"]) else "error: no such fact"
+            return "ok" if self.memory.remember(cmd.args["text"]) else "refused: looks like a secret"
+        except OSError as exc:
+            return f"error: {type(exc).__name__}"
+
+    async def _launcher_ready(self, cmd: Command) -> None:
+        """Keys sent faster than the app menu works go nowhere, or start the
+        wrong app: let it open before typing, and search before Return."""
+        if self._launcher_t is None or self.cfg.dry_run:
+            return
+        now = time.monotonic()
+        if cmd.verb == "type":
+            await asyncio.sleep(max(0.0, self._launcher_t + LAUNCHER_OPENS_S - now))
+        elif cmd.verb == "press" and "return" in cmd.args["keys"]:
+            since = self._typed_t or self._launcher_t
+            await asyncio.sleep(max(0.0, since + LAUNCHER_SEARCHES_S - now))
+
+    def _launched(self, cmd: Command, before: Frame | None) -> None:
+        """Note what starts an app, for `_launcher_ready` and `_settle`."""
+        if cmd.verb == "open":
+            self._launch = (before, APP_STARTS_S)
+        elif cmd.verb == "press" and frozenset(cmd.args["keys"]) in LAUNCHER_KEYS:
+            self._launcher_t, self._typed_t = time.monotonic(), None
+            self._launch = (before, LAUNCHER_SHOWS_S)
+        elif self._launcher_t is None:
+            return
+        elif cmd.verb == "type":
+            self._typed_t = time.monotonic()
+        elif cmd.verb in ("click", "double") or (cmd.verb == "press" and "return" in cmd.args["keys"]):
+            # A click may only open a category of the menu: wait less for it.
+            self._launch = (before, APP_STARTS_S if cmd.verb == "press" else APP_STARTS_S / 2)
+            if cmd.verb == "press":
+                self._launcher_t = None
+        elif cmd.verb == "press" and "escape" in cmd.args["keys"]:
+            self._launcher_t = None
+
+    async def _wait_for_window(self, before: Frame | None, longest: float) -> None:
+        """Wait until the screen really looks different and has come to rest,
+        not for the first changed pixel: that is the busy pointer or a clock."""
+        end = time.monotonic() + longest
+        sent, shown = self._last_dispatch_t, _small(before)
+        appeared, last, seen = False, None, -1
+        while (left := end - time.monotonic()) > 0 and not self.killswitch.stopped and not self.interrupted.is_set():
+            f = await self.ring.wait_for(lambda f: f.t > sent and f.seq > seen, min(left, 0.5))  # noqa: B023
+            f = self.ring.newest() if f else None
+            if f is None:
+                continue
+            seen, small = f.seq, _small(f)
+            if small is None:
+                continue
+            if not appeared and diff_score(shown, small) >= WINDOW_CHANGE:
+                appeared = True
+                end = min(end, time.monotonic() + WINDOW_RESTS_S)
+            elif appeared and last is not None and diff_score(last, small) < REST_CHANGE:
+                return
+            last = small
 
     async def _app_state(self, frame: Frame) -> str:
         """Element names and values for a step_done question, so a decider

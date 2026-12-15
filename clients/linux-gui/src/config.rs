@@ -92,6 +92,8 @@ pub const SPEECH: [(&str, &str, u32); 4] = [
     ("whisper:small", "Whisper Small", 250),
     ("whisper:turbo", "Whisper Turbo", 1100),
 ];
+pub const MAX_BOOST: f32 = 36.0;
+
 /// Speech to text at OpenAI, with the OpenAI key.
 pub const SPEECH_CLOUD: &str = "openai:gpt-4o-mini-transcribe";
 
@@ -103,9 +105,15 @@ pub struct Config {
     pub models: BTreeMap<String, String>,
     pub mode: Mode,
     pub drive_consent: bool,
+    /// "Full access": whole desktop, and no question before anything.
+    pub full_access: bool,
     pub speech: String,
     /// ISO 639-1, "" to detect it.
     pub language: String,
+    /// Learn: keep facts about the user for later tasks.
+    pub learn: bool,
+    /// How much louder the microphone is made, in dB.
+    pub mic_boost: f32,
 }
 
 impl Default for Config {
@@ -115,8 +123,11 @@ impl Default for Config {
             models: BTreeMap::new(),
             mode: Mode::DryRun,
             drive_consent: false,
+            full_access: false,
             speech: SPEECH[0].0.into(),
             language: crate::i18n::locale_language(),
+            learn: true,
+            mic_boost: 0.0,
         }
     }
 }
@@ -176,6 +187,16 @@ impl Config {
         }
     }
 
+    /// Full access counts only for the whole desktop.
+    pub fn never_asks(&self) -> bool {
+        self.full_access && self.effective_mode() == Mode::Drive
+    }
+
+    /// The boost as a factor: 6 dB is twice as loud.
+    pub fn mic_gain(&self) -> f32 {
+        10f32.powf(self.mic_boost.clamp(0.0, MAX_BOOST) / 20.0)
+    }
+
     /// The keys the brain gets: the model's, and OpenAI's for speech at
     /// OpenAI and the safety check (an offline check runs without it).
     pub fn brain_keys(&self) -> Vec<&'static str> {
@@ -205,6 +226,13 @@ mod tests {
         c.provider = "Claude".into();
         assert!(c.plan());
         assert_eq!(c.model(), "haiku");
+        assert!(!c.never_asks() && c.mic_gain() == 1.0, "only when chosen");
+        c.full_access = true;
+        assert!(c.never_asks());
+        c.mode = Mode::Background;
+        assert!(!c.never_asks());
+        c.mic_boost = 20.0;
+        assert!((c.mic_gain() - 10.0).abs() < 0.01);
         c.provider = "Unknown".into();
         assert!(c.demo());
     }

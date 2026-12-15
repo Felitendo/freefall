@@ -111,6 +111,11 @@ SYSTEM_PROMPT = _platform_prompt()
 _MAC_SPOTLIGHT_LINE = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps."""
 _MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
 - Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."""
+_LINUX_WIN_LINE = """- Press win (the Super key) to open the app search, ctrl+l"""
+_LINUX_OPEN_LINES = """- To start an app or open a folder, write open "Name" (open "Firefox", open "Downloads") and end the turn: the next screenshot comes once its window is there. Do not look for apps in the app menu. Only if open fails: press win, type the name, end the turn, and press return once the right app is marked.
+- An app can take several seconds to start. If its window is not there yet, write wait 2000 and end the turn. Never start it a second time.
+- Use ctrl+l"""
+_LINUX_OPEN_COMMAND = 'open "Name"               (start an app or open a folder: open "Firefox")\n'
 OPEN_COMMAND_LINE = (
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
@@ -236,13 +241,15 @@ def system_prompt(
     platform: str | None = None,
     language: str = "",
     app_client: bool = False,
+    background: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
     app_client: the Freefall app executes the lines (it has `open "Name"`):
-    on macOS the prompt lists it and stops suggesting Spotlight.
+    on macOS the prompt lists it and stops suggesting Spotlight, on Linux
+    the app menu (not in background mode, which stays in one app).
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
@@ -262,6 +269,10 @@ def system_prompt(
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    if app_client and not guide and not background and platform == "linux":
+        prompt = prompt.replace(_LINUX_WIN_LINE, _LINUX_OPEN_LINES).replace(
+            "wait MS ", _LINUX_OPEN_COMMAND + "wait MS ", 1
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")

@@ -35,6 +35,8 @@ pub struct Settings {
     pub app: Option<crate::RunningApp>,
     /// The user allowed the agent to use the mouse and keyboard.
     pub drive_consent: bool,
+    /// Full access: no questions before risky actions.
+    pub never_ask: bool,
     /// The app has a stop shortcut the desktop bound to real keys.
     pub stop_shortcut: bool,
 }
@@ -45,6 +47,10 @@ pub enum Cmd {
     Ask(String),
     /// Hands-free talk on or off.
     Talk(bool),
+    /// The microphone only for the window's meter: nothing leaves this thread.
+    TestMic(bool),
+    /// How many times louder than it comes in.
+    Gain(f32),
     Confirm {
         id: String,
         approved: bool,
@@ -129,6 +135,7 @@ impl Engine {
                     settings: None,
                     live: None,
                     talk: None,
+                    gain: 1.0,
                 }
                 .run()
             })
@@ -171,6 +178,8 @@ impl Live {
 struct Talk {
     mic: Mic,
     vad: Vad,
+    /// False for a test of the microphone.
+    sending: bool,
     /// The last one the window got.
     level: f32,
 }
@@ -183,6 +192,7 @@ struct Worker {
     settings: Option<Settings>,
     live: Option<Live>,
     talk: Option<Talk>,
+    gain: f32,
 }
 
 impl Worker {
@@ -233,6 +243,13 @@ impl Worker {
                 self.report(sent);
             }
             Cmd::Talk(on) => self.talk(on),
+            Cmd::TestMic(true) if self.talk.is_none() => {
+                let opened = self.open_mic(false);
+                self.report(opened);
+            }
+            Cmd::TestMic(false) if !self.talking() => self.hang_up(),
+            Cmd::TestMic(_) => {}
+            Cmd::Gain(gain) => self.gain = gain.clamp(1.0, 100.0),
             Cmd::Confirm { id, approved } => {
                 if let Some(l) = self.live.as_mut() {
                     let sent = l.client.reply_confirm(&id, approved).map(|_| ());
@@ -270,22 +287,30 @@ impl Worker {
     fn talk(&mut self, on: bool) {
         if !on {
             self.hang_up();
-        } else if self.talk.is_none() {
+        } else if !self.talking() {
+            self.talk = None; // a test of the microphone
             // First the microphone: what is said while the session opens waits there.
-            let opened = Mic::start().and_then(|mic| {
-                self.talk = Some(Talk {
-                    mic,
-                    vad: Vad::default(),
-                    level: 0.0,
-                });
-                self.emit(Event::Recording(true));
-                self.connected().map(|_| ())
-            });
+            let opened = self.open_mic(true).and_then(|_| self.connected().map(|_| ()));
             if opened.is_err() {
                 self.hang_up();
             }
             self.report(opened);
         }
+    }
+
+    fn open_mic(&mut self, sending: bool) -> Result<(), String> {
+        self.talk = Some(Talk {
+            mic: Mic::start()?,
+            vad: Vad::default(),
+            sending,
+            level: 0.0,
+        });
+        self.emit(Event::Recording(true));
+        Ok(())
+    }
+
+    fn talking(&self) -> bool {
+        self.talk.as_ref().is_some_and(|t| t.sending)
     }
 
     fn hang_up(&mut self) {
@@ -305,9 +330,12 @@ impl Worker {
         let mut level = None;
         let gone = loop {
             match t.mic.chunks.try_recv() {
-                Ok(chunk) => {
+                Ok(mut chunk) => {
+                    mic::amplify(&mut chunk, self.gain);
                     level = Some(mic::level(&chunk));
-                    if let Some(Heard::End(pcm)) = t.vad.feed(&chunk) {
+                    if t.sending
+                        && let Some(Heard::End(pcm)) = t.vad.feed(&chunk)
+                    {
                         said.push(pcm);
                     }
                 }
@@ -386,6 +414,7 @@ impl Worker {
         cfg.mode = s.mode;
         cfg.drive_consent = s.drive_consent;
         cfg.confirm = ConfirmPolicy::Ask;
+        cfg.never_ask = s.never_ask;
         if let (Some(app), Some(binding)) = (private, real.target) {
             cfg.scope = CaptureScope::Private {
                 display: 1,
@@ -435,6 +464,7 @@ impl Worker {
 
     /// One round with the brain: frames out, messages in, the user's stop.
     fn turn(&mut self) -> Result<(), String> {
+        let talking = self.talking();
         let Some(l) = self.live.as_mut() else { return Ok(()) };
         let was_stopped = l.client.stopped();
         let takeovers = l.client.takeovers;
@@ -461,7 +491,7 @@ impl Worker {
         l.client.labels.clear();
         l.client.results.clear();
         // A conversation keeps its session, and with it what was said before.
-        if l.busy() || self.talk.is_some() {
+        if l.busy() || talking {
             l.last_use = Instant::now();
         }
         let idle = if l.settings.mode == Mode::Background {

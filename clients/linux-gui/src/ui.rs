@@ -23,10 +23,11 @@ pub enum Pane {
     Model,
     Voice,
     Control,
+    Memory,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 4] = [Pane::Chat, Pane::Model, Pane::Voice, Pane::Control];
+    pub const ALL: [Pane; 5] = [Pane::Chat, Pane::Model, Pane::Voice, Pane::Control, Pane::Memory];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -34,6 +35,7 @@ impl Pane {
             Pane::Model => t("Model"),
             Pane::Voice => t("Voice"),
             Pane::Control => t("Control"),
+            Pane::Memory => t("Memory"),
         }
     }
 }
@@ -103,6 +105,8 @@ pub struct Ui {
     pub connecting: bool,
     /// Hands-free talk is on: the microphone is open.
     pub talking: bool,
+    /// The microphone is on for the meter in the settings only.
+    pub testing: bool,
     /// When the talk keys went down; none once they are up.
     pressed: Option<Instant>,
     pub level: Meter,
@@ -115,6 +119,8 @@ pub struct Ui {
     pub stored: BTreeSet<&'static str>,
     /// The Claude and ChatGPT sign-ins (`brain::plans`); none while looking.
     pub plans: Option<BTreeMap<String, String>>,
+    /// What it learned; none until it was read.
+    pub memory: Option<brain::Memory>,
     pub keys: Keys,
     pub speech: Vec<String>,
     /// The speech model that downloads, and how far it is.
@@ -157,6 +163,7 @@ impl Ui {
             asked: false,
             connecting: false,
             talking: false,
+            testing: false,
             pressed: None,
             level: Meter::default(),
             question: None,
@@ -166,6 +173,7 @@ impl Ui {
             looking: false,
             stored: BTreeSet::new(),
             plans: None,
+            memory: None,
             keys: Keys::default(),
             speech: Vec::new(),
             download: None,
@@ -210,6 +218,8 @@ impl Ui {
     pub fn begin(&mut self) {
         self.background(brain::speech_ready, |s, ready| s.speech = ready);
         self.start_brain();
+        self.send_gain();
+        self.read_memory();
         // A sign-in that is there already beats a demo or a missing key.
         self.background(
             || (stored_keys(), brain::plans()),
@@ -295,6 +305,7 @@ impl Ui {
                 mode: self.cfg.effective_mode(),
                 app: self.app.clone(),
                 drive_consent: self.cfg.drive_consent,
+                never_ask: self.cfg.never_asks(),
                 stop_shortcut: self.keys.stop.is_some(),
             }));
         }
@@ -342,8 +353,12 @@ impl Ui {
         }
     }
 
-    pub fn choose_mode(&mut self, mode: Mode) {
+    pub fn choose_mode(&mut self, mode: Mode, full_access: bool) {
         self.cfg.mode = mode;
+        self.cfg.full_access = full_access;
+        if self.cfg.never_asks() && self.question.is_some() {
+            self.answer(true); // the choice answers what is on screen, too
+        }
         self.consent = mode == Mode::Drive && !self.cfg.drive_consent;
         self.save();
         self.send_settings();
@@ -362,6 +377,7 @@ impl Ui {
         if !allowed {
             if self.cfg.mode == Mode::Drive {
                 self.cfg.mode = Mode::DryRun;
+                self.cfg.full_access = false;
                 self.stop_task();
             }
             // The desktop forgets it too and asks again next time.
@@ -407,6 +423,74 @@ impl Ui {
 
     pub fn choose_language(&mut self, code: &str) {
         self.cfg.language = code.to_string();
+        self.save();
+        self.restart_brain();
+    }
+
+    /// The slider in the settings; `done` once it is let go.
+    pub fn boost_mic(&mut self, db: f32, done: bool) {
+        self.cfg.mic_boost = db;
+        self.send_gain();
+        if done {
+            self.save();
+        }
+    }
+
+    fn send_gain(&self) {
+        if let Some(h) = &self.host {
+            h.engine.send(Cmd::Gain(self.cfg.mic_gain()));
+        }
+    }
+
+    /// The meter in the settings without a conversation.
+    pub fn test_mic(&mut self, on: bool) {
+        if self.talking || self.testing == on {
+            return;
+        }
+        self.testing = on;
+        self.level.set(0.0);
+        if let Some(h) = &self.host {
+            h.engine.send(Cmd::TestMic(on));
+        }
+    }
+
+    pub fn show(&mut self, pane: Pane) {
+        self.open = None;
+        self.pane = pane;
+        self.test_mic(false);
+        if pane == Pane::Memory {
+            self.read_memory();
+        }
+    }
+
+    /// Read it again, and say what is new.
+    fn read_memory(&self) {
+        self.background(|| brain::memory(&[]), |s, m| s.memory_read(m));
+    }
+
+    fn memory_read(&mut self, now: Option<brain::Memory>) {
+        let Some(now) = now else { return };
+        if let Some(old) = self.memory.take() {
+            for fact in now.facts.iter().filter(|f| !old.facts.contains(f)) {
+                self.push(Item::Note(tf("Remembered: {}", fact)));
+            }
+        }
+        self.memory = Some(now);
+    }
+
+    pub fn forget(&mut self, fact: String) {
+        self.background(
+            move || brain::memory(&["forget", "--", &fact]),
+            |s, m| s.memory = m.or(s.memory.take()),
+        );
+    }
+
+    pub fn forget_all(&mut self) {
+        self.background(|| brain::memory(&["clear"]), |s, m| s.memory = m.or(s.memory.take()));
+    }
+
+    pub fn toggle_learning(&mut self) {
+        self.cfg.learn = !self.cfg.learn;
         self.save();
         self.restart_brain();
     }
@@ -569,6 +653,7 @@ impl Ui {
 
     fn set_talking(&mut self, on: bool) {
         self.talking = on;
+        self.testing = false;
         self.level.set(0.0);
         if let Some(h) = &self.host {
             h.hud.update(move |s, _| s.talking = on);
@@ -665,6 +750,7 @@ impl Ui {
             }
             Event::Recording(true) => {}
             Event::Recording(false) => {
+                self.testing = false;
                 // Off because of a problem, which comes as an event of its own.
                 if self.talking {
                     self.set_talking(false);
@@ -723,6 +809,13 @@ impl Ui {
                 if let Some((done, e)) = open {
                     *done = true;
                     *e = error.map(|e| steps::reason(&e));
+                }
+            }
+            // A task from before the user chose full access may still ask.
+            Event::Confirm { id, summary, .. } if self.cfg.never_asks() => {
+                self.push(Item::Note(tf("Allowed: {}", &summary)));
+                if let Some(h) = &self.host {
+                    h.engine.send(Cmd::Confirm { id, approved: true });
                 }
             }
             Event::Confirm { id, summary, seconds } => {
@@ -784,7 +877,13 @@ impl Ui {
             }
             return;
         }
-        if !self.active.remove(&id) || !self.active.is_empty() {
+        if !self.active.remove(&id) {
+            return;
+        }
+        if self.cfg.learn {
+            self.read_memory();
+        }
+        if !self.active.is_empty() {
             return;
         }
         self.question = None;
@@ -1015,6 +1114,44 @@ mod tests {
         });
         s.submit();
         assert_eq!(s.items.len(), 1);
+    }
+
+    #[test]
+    fn full_access_asks_nothing_and_ends_with_the_mode() {
+        let mut s = ui();
+        s.cfg.provider = "Claude".into();
+        s.cfg.drive_consent = true;
+        let ask = || Event::Confirm {
+            id: "q".into(),
+            summary: "click Send".into(),
+            seconds: 60.0,
+        };
+        s.cfg.mode = Mode::Drive;
+        s.event(ask());
+        assert!(s.question.is_some());
+        s.question = None;
+        s.cfg.full_access = true;
+        s.event(ask());
+        assert!(s.question.is_none() && s.items.len() == 1);
+        s.cfg.mode = Mode::Background;
+        s.event(ask());
+        assert!(s.question.is_some());
+    }
+
+    #[test]
+    fn only_new_facts_are_news() {
+        let mut s = ui();
+        let memory = |facts: &[&str]| {
+            Some(brain::Memory {
+                facts: facts.iter().map(|f| f.to_string()).collect(),
+                tasks: Vec::new(),
+            })
+        };
+        s.memory_read(memory(&["uses Firefox"]));
+        assert!(s.items.is_empty(), "known from the last time");
+        s.memory_read(None);
+        s.memory_read(memory(&["uses Firefox", "mail is in Thunderbird"]));
+        assert_eq!(s.items, [Item::Note("Remembered: mail is in Thunderbird".into())]);
     }
 
     #[test]

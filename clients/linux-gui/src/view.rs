@@ -2,9 +2,10 @@
 
 use freefall_client_core::protocol::Mode;
 use rune::{Cx, El, Icon, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, SegmentedControl, Spinner, TextInput};
+use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, SegmentedControl, Slider, Spinner, TextInput};
 
 use crate::brain;
+use crate::config::MAX_BOOST;
 use crate::controls::{Choice, GUTTER, Paint, ROW_PX, page, section, select, setting_row, toggle_row};
 use crate::i18n::{t, tf};
 use crate::icons;
@@ -18,6 +19,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         Pane::Model => scrolling(model(ui, p, &mut layer)),
         Pane::Voice => scrolling(voice(ui, p, &mut layer)),
         Pane::Control => scrolling(control(ui, p)),
+        Pane::Memory => scrolling(memory(ui, p)),
     };
     let panel = col()
         .key("panel")
@@ -141,6 +143,7 @@ fn pane_icon(pane: Pane) -> &'static Icon {
         Pane::Model => &icons::CHIP,
         Pane::Voice => &icons::MIC,
         Pane::Control => &icons::POINTER,
+        Pane::Memory => &icons::MEMORY,
     }
 }
 
@@ -162,8 +165,7 @@ fn nav_item(p: Paint, pane: Pane, on: bool) -> El {
         .press(c.pressed)
         .on_press_tx(move |s: &mut Ui, tx: &mut Tx| {
             tx.instant();
-            s.open = None;
-            s.pane = pane;
+            s.show(pane);
         })
         .child(
             icon(pane_icon(pane), 16.0)
@@ -214,13 +216,26 @@ fn brain_state(ui: &Ui, p: Paint) -> El {
 
 // ---------------------------------------------------------------- tasks
 
-const MODES: [Mode; 4] = [Mode::Guide, Mode::DryRun, Mode::Background, Mode::Drive];
+/// What Freefall may do: the mode, and whether it asks nothing in it.
+const MODES: [(Mode, bool); 5] = [
+    (Mode::Guide, false),
+    (Mode::DryRun, false),
+    (Mode::Background, false),
+    (Mode::Drive, false),
+    (Mode::Drive, true),
+];
 
-fn mode_text(m: Mode) -> (&'static str, &'static str) {
-    match m {
+fn mode_text(m: (Mode, bool)) -> (&'static str, &'static str) {
+    match m.0 {
         Mode::Guide => (t("Ask"), t("Answers questions about your screen and never acts.")),
         Mode::DryRun => (t("Preview"), t("Shows what it would do and clicks nothing.")),
         Mode::Background => (t("One app"), t("Works in one app while you keep using your mouse.")),
+        Mode::Drive if m.1 => (
+            t("Full access"),
+            t(
+                "Uses your mouse and keyboard and never asks, not even before it sends, deletes or buys. Esc twice stops it.",
+            ),
+        ),
         Mode::Drive => (
             t("Whole desktop"),
             t("Uses your mouse and keyboard. Esc twice or touching the mouse stops it."),
@@ -231,12 +246,13 @@ fn mode_text(m: Mode) -> (&'static str, &'static str) {
 fn chat(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let mut top = col().key("modes").px(GUTTER).pb(12.0).gap(8.0);
     let labels = MODES.map(|m| mode_text(m).0);
-    let at = MODES.iter().position(|m| *m == ui.cfg.mode);
+    let now = (ui.cfg.mode, ui.cfg.full_access && ui.cfg.mode == Mode::Drive);
+    let at = MODES.iter().position(|m| *m == now);
     top = top.child(
         SegmentedControl::new(&labels, at)
             .label(t("What Freefall may do"))
             .width(None)
-            .on_pick(|s: &mut Ui, i, _| s.choose_mode(MODES[i]))
+            .on_pick(|s: &mut Ui, i, _| s.choose_mode(MODES[i].0, MODES[i].1))
             .build(p.k)
             .key("mode"),
     );
@@ -244,7 +260,7 @@ fn chat(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let about = if blocked {
         t("The demo only shows a preview. Pick a model to let it act.")
     } else {
-        mode_text(ui.cfg.mode).1
+        mode_text(now).1
     };
     top = top.child(text(about).key("about").font(p.k.ty.small).color(p.muted()).wrap());
     if ui.cfg.mode == Mode::Background && !blocked {
@@ -467,7 +483,7 @@ fn consent(ui: &Ui, p: Paint) -> Option<El> {
         return None;
     }
     let no = Button::new(t("No"))
-        .on_press(|s: &mut Ui| s.choose_mode(Mode::DryRun))
+        .on_press(|s: &mut Ui| s.choose_mode(Mode::DryRun, false))
         .build(p.k)
         .key("no");
     let yes = Button::new(t("Allow"))
@@ -479,7 +495,11 @@ fn consent(ui: &Ui, p: Paint) -> Option<El> {
         p,
         "consent",
         t("Let Freefall use your mouse and keyboard?"),
-        t("It can then click and type in every app. Before risky steps it asks. Your desktop asks once more."),
+        if ui.cfg.full_access {
+            t("It can then click and type in every app, without asking you again. Your desktop asks once more.")
+        } else {
+            t("It can then click and type in every app. Before risky steps it asks. Your desktop asks once more.")
+        },
         vec![no, yes],
     ))
 }
@@ -789,6 +809,7 @@ fn voice(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
         language,
     ));
     page("voice")
+        .child(section(p, "mic", t("Microphone"), microphone(ui, p)))
         .child(section(p, "model", t("Speech to text"), rows))
         .child(section(
             p,
@@ -805,6 +826,54 @@ fn voice(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                 shortcuts_note(p),
             ],
         ))
+}
+
+fn microphone(ui: &Ui, p: Paint) -> Vec<El> {
+    let times = format!("{:.0}×", ui.cfg.mic_gain());
+    let louder = row()
+        .key("louder")
+        .gap(12.0)
+        .center_y()
+        .child(
+            Slider::new("boost", ui.cfg.mic_boost)
+                .range(0.0..=MAX_BOOST)
+                .step(2.0)
+                .label(t("Microphone volume"))
+                .hide_label()
+                .value_text(times.clone())
+                .width(180.0)
+                .on_change(|s: &mut Ui, db, done| s.boost_mic(db, done))
+                .build(p.k),
+        )
+        .child(text(times).key("times").w(32.0).font(p.k.ty.ui).color(p.muted()));
+    let on = ui.talking || ui.testing;
+    let mut check = row().key("check").gap(12.0).center_y();
+    if on {
+        check = check.child(ui.level.view(p));
+    }
+    if !ui.talking {
+        check = check.child(
+            Button::new(if ui.testing { t("Done") } else { t("Test") })
+                .on_press(|s: &mut Ui| s.test_mic(!s.testing))
+                .build(p.k)
+                .key("test"),
+        );
+    }
+    let hint = if on {
+        t("Speak normally: the dots should grow clearly, and stay small when you are quiet.")
+    } else {
+        t("Shows how loud you are. Nothing is recorded or sent.")
+    };
+    vec![
+        setting_row(
+            p,
+            "boost",
+            t("Microphone volume"),
+            Some(t("Makes the microphone louder, only for Freefall.")),
+            louder,
+        ),
+        setting_row(p, "check", t("Test the microphone"), Some(hint), check),
+    ]
 }
 
 fn shortcut(p: Paint, key: &str, title: &str, about: &str, keys: &Option<String>) -> El {
@@ -852,7 +921,7 @@ fn control(ui: &Ui, p: Paint) -> El {
                     ui.cfg.drive_consent,
                     Ui::toggle_consent,
                 ),
-                note(p, t("Before it clicks something risky, like Send or Delete, Freefall asks you first. Pressing Enter is always allowed.")),
+                note(p, t("Before it clicks something risky, like Send or Delete, Freefall asks you first. Only in “Full access” it never does. Pressing Enter is always allowed.")),
             ],
         ))
         .child(section(
@@ -865,4 +934,69 @@ fn control(ui: &Ui, p: Paint) -> El {
                 shortcuts_note(p),
             ],
         ))
+}
+
+fn memory(ui: &Ui, p: Paint) -> El {
+    let known = ui.memory.clone().unwrap_or_default();
+    let mut rows: Vec<El> = known
+        .facts
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, fact)| {
+            let gone = fact.clone();
+            let forget = IconButton::new(&icons::CROSS)
+                .variant(IconButtonVariant::Ghost)
+                .label(tf("Forget: {}", fact))
+                .on_press(move |s: &mut Ui| s.forget(gone.clone()))
+                .build(p.k)
+                .key("forget");
+            setting_row(p, &format!("fact{i}"), fact, None, forget)
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(note(
+            p,
+            t("Nothing yet. Say for example: “Remember that I use Firefox.” It also picks things up by itself."),
+        ));
+    }
+    let mut page = page("memory").child(section(
+        p,
+        "learning",
+        t("Learning"),
+        vec![
+            toggle_row(
+                p,
+                "learn",
+                t("Learn along"),
+                t("Freefall keeps what you like, what you correct and what works on this computer, for later tasks."),
+                ui.cfg.learn,
+                Ui::toggle_learning,
+            ),
+            note(
+                p,
+                t("Kept in a file on this computer. The model you picked gets it with every task. Passwords are left out."),
+            ),
+        ],
+    ));
+    page = page.child(section(p, "facts", t("What it knows"), rows));
+    if !known.facts.is_empty() || !known.tasks.is_empty() {
+        let all = Button::new(t("Forget everything"))
+            .on_press(|s: &mut Ui| s.forget_all())
+            .build(p.k)
+            .key("all");
+        page = page.child(section(
+            p,
+            "clear",
+            t("Clear"),
+            vec![setting_row(
+                p,
+                "everything",
+                t("Forget everything"),
+                Some(t("Also the last requests, which it keeps to know what came before.")),
+                all,
+            )],
+        ));
+    }
+    page
 }

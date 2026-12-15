@@ -71,6 +71,8 @@ fn arguments(c: &Config, port: u16) -> Vec<String> {
     a.push(format!("--provider={}:{}", c.provider().vendor, c.model().trim()));
     if c.demo() {
         a.push("--decider=local".into());
+    } else if c.learn {
+        a.push("--memory".into());
     }
     if SPEECH.iter().any(|(id, ..)| *id == c.speech) || c.speech == SPEECH_CLOUD {
         a.push(format!("--stt={}", c.speech));
@@ -278,6 +280,26 @@ pub fn speech_ready() -> Vec<String> {
         .collect()
 }
 
+/// What Freefall learned, from the brain's own file.
+#[derive(serde::Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Memory {
+    pub facts: Vec<String>,
+    /// The last requests.
+    pub tasks: Vec<String>,
+}
+
+/// Read it; `change` forgets something first.
+pub fn memory(change: &[&str]) -> Option<Memory> {
+    let out = Command::new(cli())
+        .args(["memory", "--json"])
+        .args(change)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
 /// The sign-ins that work without an API key: vendor to "ready",
 /// "signed-out" or "missing".
 pub fn plans() -> BTreeMap<String, String> {
@@ -330,6 +352,7 @@ mod tests {
             &a[7..],
             [
                 "--provider=ollama:x --host 0.0.0.0",
+                "--memory",
                 "--stt=whisper:small",
                 "--stt-language=fr"
             ]

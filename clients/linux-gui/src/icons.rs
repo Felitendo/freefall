@@ -60,6 +60,11 @@ line_icon!(
         "M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"
     ]
 );
+line_icon!(
+    MEMORY,
+    "ff-memory",
+    ["M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"]
+);
 line_icon!(SEND, "ff-send", ["M5 12l7-7l7 7", "M12 19V5"]);
 line_icon!(CHECK, "ff-check", ["M20 6L9 17l-5-5"]);
 line_icon!(CROSS, "ff-cross", ["M18 6L6 18", "M6 6l12 12"]);

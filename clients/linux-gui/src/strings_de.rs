@@ -48,10 +48,6 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("API key", "API-Schlüssel"),
     ("Allow", "Erlauben"),
     (
-        "Before it clicks something risky, like Send or Delete, Freefall asks you first. Pressing Enter is always allowed.",
-        "Bevor Freefall etwas Riskantes wie Senden oder Löschen anklickt, fragt es dich. Enter drücken darf es immer.",
-    ),
-    (
         "Press once and Freefall listens all the time, also while it works. Press again to end it.",
         "Einmal drücken, und Freefall hört dauerhaft zu, auch während es arbeitet. Nochmal drücken beendet es.",
     ),
@@ -73,6 +69,59 @@ pub const STRINGS: &[(&str, &str)] = &[
     (
         "The microphone went away, so Freefall no longer listens.",
         "Das Mikrofon ist weg, darum hört Freefall nicht mehr zu.",
+    ),
+    (
+        "Before it clicks something risky, like Send or Delete, Freefall asks you first. Only in “Full access” it never does. Pressing Enter is always allowed.",
+        "Bevor Freefall etwas Riskantes wie Senden oder Löschen anklickt, fragt es dich. Nur im „Vollzugriff“ fragt es nie. Enter drücken darf es immer.",
+    ),
+    ("Full access", "Vollzugriff"),
+    (
+        "Uses your mouse and keyboard and never asks, not even before it sends, deletes or buys. Esc twice stops it.",
+        "Nutzt Maus und Tastatur und fragt nie nach, auch nicht vor dem Senden, Löschen oder Kaufen. Zweimal Esc stoppt es.",
+    ),
+    (
+        "It can then click and type in every app, without asking you again. Your desktop asks once more.",
+        "Es kann dann in jeder App klicken und tippen, ohne dich noch mal zu fragen. Dein Desktop fragt noch einmal nach.",
+    ),
+    ("Microphone", "Mikrofon"),
+    ("Microphone volume", "Mikrofon-Lautstärke"),
+    (
+        "Makes the microphone louder, only for Freefall.",
+        "Macht das Mikrofon lauter, nur für Freefall.",
+    ),
+    ("Test", "Testen"),
+    ("Test the microphone", "Mikrofon testen"),
+    (
+        "Shows how loud you are. Nothing is recorded or sent.",
+        "Zeigt, wie laut du bist. Nichts wird aufgenommen oder verschickt.",
+    ),
+    (
+        "Speak normally: the dots should grow clearly, and stay small when you are quiet.",
+        "Sprich ganz normal: Die Punkte sollten deutlich wachsen und klein bleiben, wenn du still bist.",
+    ),
+    ("Memory", "Gedächtnis"),
+    ("Remembered: {}", "Gemerkt: {}"),
+    ("Forget: {}", "Vergessen: {}"),
+    (
+        "Nothing yet. Say for example: “Remember that I use Firefox.” It also picks things up by itself.",
+        "Noch nichts. Sag zum Beispiel: „Merk dir, dass ich Firefox benutze.“ Freefall merkt sich auch von selbst etwas.",
+    ),
+    ("Learning", "Lernen"),
+    ("Learn along", "Mitlernen"),
+    (
+        "Freefall keeps what you like, what you correct and what works on this computer, for later tasks.",
+        "Freefall merkt sich, was du magst, was du korrigierst und was auf diesem Rechner klappt, und nutzt es später.",
+    ),
+    (
+        "Kept in a file on this computer. The model you picked gets it with every task. Passwords are left out.",
+        "Liegt in einer Datei auf diesem Rechner. Das gewählte Modell bekommt es bei jeder Aufgabe mit. Passwörter werden ausgelassen.",
+    ),
+    ("What it knows", "Was es weiß"),
+    ("Forget everything", "Alles vergessen"),
+    ("Clear", "Leeren"),
+    (
+        "Also the last requests, which it keeps to know what came before.",
+        "Auch die letzten Aufträge, die es sich merkt, um den Zusammenhang zu kennen.",
     ),
     ("Allowed: {}", "Erlaubt: {}"),
     (
@@ -173,7 +222,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "Only in the mode “Whole desktop”. Switching it off also takes the permission back from your desktop.",
-        "Nur im Modus „Ganzer Desktop“. Ausschalten vergisst auch die Freigabe deines Desktops.",
+        "Nur im Modus „Desktop“. Ausschalten vergisst auch die Freigabe deines Desktops.",
     ),
     ("Open", "Öffnen"),
     ("Open Freefall", "Freefall öffnen"),
@@ -268,7 +317,7 @@ pub const STRINGS: &[(&str, &str)] = &[
         "Während einer Aufgabe gehen Bilder von dem, was du freigibst, und deine Anfrage an den Anbieter. Dazwischen wird nichts gesendet.",
     ),
     ("Who thinks", "Wer denkt"),
-    ("Whole desktop", "Ganzer Desktop"),
+    ("Whole desktop", "Desktop"),
     ("Work from every app.", "Gehen aus jeder App."),
     ("Working", "Arbeitet"),
     (

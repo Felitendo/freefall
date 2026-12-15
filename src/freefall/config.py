@@ -84,6 +84,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_fast_path",
         "confirmations",
         "allow_enter",
+        "memory",
         "pointer",
         "dexter_url",
         "dexter_allow_cleartext",
@@ -261,6 +262,11 @@ class Config:
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).
     app_notes: bool = True
+
+    # Long-term memory (data_dir/memory.json, `freefall memory`): the planner
+    # keeps short facts about the user and this computer, and later tasks see
+    # them together with the last few requests.
+    memory: bool = False
 
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))

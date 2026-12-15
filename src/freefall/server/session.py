@@ -19,6 +19,8 @@ from .. import draw, instant
 from ..app_notes import AppNotes
 from ..audio.local_speech import LocalSpeechError
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
+from ..memory import Memory
+from ..memory import clean as clean_fact
 from ..audio.utterance import clean_transcript, heard_speech, is_filler, is_stop
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
@@ -193,6 +195,7 @@ class Session:
         self.capture = None
         self.transcription = None
         self.question = False  # the last task ended with one, so "yes" is an answer
+        self.learned = Memory.in_data_dir(cfg.data_dir) if getattr(cfg, "memory", False) and ws is not None else None
         self.utterances = deque(maxlen=4)  # hands-free: said while one is being transcribed
         self.display = 0
         self.live = None
@@ -732,6 +735,11 @@ class Session:
             hint = memory_hint(self.memory)
             b.hints.append(hint)
             b.private_hints.append(hint)  # in the prompt, never in the run log
+        if planning and self.learned:
+            b.memory = self.learned
+            hint = self.learned.hint(skip={clean_fact(q) for q, _, _ in self.history})
+            b.hints.append(hint)
+            b.private_hints.append(hint)
         if planning and not guide and (earlier := self.history):
             hint = history_hint(earlier)
             b.hints.append(hint)
@@ -745,7 +753,7 @@ class Session:
 
     @property
     def keeps_history(self):
-        return bool(self.memory) or self.cfg.conversation
+        return bool(self.memory) or self.cfg.conversation or self.learned is not None
 
     @property
     def history(self):
@@ -760,6 +768,11 @@ class Session:
 
     def remember(self, t, outcome):
         """Keep a finished acting task for follow-ups, only while Memory is on."""
+        if self.learned and t.id in self.user_tasks:
+            try:
+                self.learned.add_task(t.title, outcome)
+            except OSError as exc:
+                log(f"memory not saved: {type(exc).__name__}")
         if not self.keeps_history:
             self._history.clear()
             return

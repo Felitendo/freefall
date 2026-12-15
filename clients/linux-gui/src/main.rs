@@ -142,12 +142,32 @@ const SCENES: &[Scene] = &[
         s.cfg.provider = "ChatGPT".into();
         s.model = rune::TextEdit::new(s.cfg.model());
     }),
+    ("full-access", |s| {
+        s.cfg.mode = Mode::Drive;
+        s.cfg.full_access = true;
+    }),
+    ("microphone", |s| {
+        s.pane = Pane::Voice;
+        s.cfg.mic_boost = 20.0;
+        s.testing = true;
+        s.level.set(0.7);
+    }),
     ("voice", |s| {
         s.pane = Pane::Voice;
         s.speech.clear();
         s.download = Some(("parakeet:v3".into(), 0.42));
     }),
     ("control", |s| s.pane = Pane::Control),
+    ("memory", |s| {
+        s.pane = Pane::Memory;
+        s.memory = Some(brain::Memory {
+            facts: vec![
+                "Writes mail in Thunderbird".into(),
+                "Prefers Firefox over Chromium".into(),
+            ],
+            tasks: vec!["open the mail".into()],
+        });
+    }),
 ];
 
 fn setup(s: &mut Ui, waker: rune::Waker) {
@@ -161,6 +181,7 @@ fn setup(s: &mut Ui, waker: rune::Waker) {
 /// With the tray icon, closing the window only puts it away.
 fn on_close(s: &mut Ui, tx: &mut Tx) {
     s.open = None;
+    s.test_mic(false);
     if !s.tray {
         tx.quit();
     }

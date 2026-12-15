@@ -67,6 +67,17 @@ pub fn db(pcm: &[u8]) -> f32 {
     (10.0 * (sum / n as f64).log10()) as f32
 }
 
+/// Make a chunk `gain` times as loud, cut off at the loudest there is.
+pub fn amplify(pcm: &mut [u8], gain: f32) {
+    if gain == 1.0 {
+        return;
+    }
+    for s in pcm.chunks_exact_mut(2) {
+        let v = i16::from_le_bytes([s[0], s[1]]) as f32 * gain;
+        s.copy_from_slice(&(v as i16).to_le_bytes()); // `as` stops at the limits
+    }
+}
+
 /// Seconds of sound in `bytes`.
 pub fn seconds(bytes: usize) -> f32 {
     bytes as f32 / (RATE * 2) as f32
@@ -92,5 +103,10 @@ mod tests {
         assert!(speech > 0.4 && speech < 0.8, "{speech}");
         assert_eq!(level(&tone(30000)), 1.0);
         assert_eq!(seconds(48_000), 1.0);
+        let mut quiet = tone(100);
+        amplify(&mut quiet, 20.0);
+        assert_eq!(quiet, tone(2000));
+        amplify(&mut quiet, 100.0);
+        assert_eq!(level(&quiet), 1.0, "cut off, not wrapped around");
     }
 }

@@ -28,6 +28,9 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// Full access: the brain asks nothing before risky actions. Its deny
+    /// rules and the user's stop stay.
+    pub never_ask: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -41,6 +44,7 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            never_ask: false,
             platform: platform_of(client_name).map(str::to_string),
         }
     }
@@ -203,6 +207,7 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            confirmations: self.cfg.never_ask.then_some(false),
             platform: self.cfg.platform.clone(),
         };
         self.send(ev::SESSION_CREATE, &create)?;

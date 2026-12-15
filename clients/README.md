@@ -63,6 +63,22 @@ stop keys end the running task first, and with nothing running the
 conversation. The window starts its brain with `--conversation`, and with
 `--allow-enter`: Return never asks, clicks on Send or Delete still do.
 
+"Full access" is "Whole desktop" without any question, also before sending,
+deleting or buying (`confirmations: false` in `session.create`). What the
+brain refuses outright, such as destructive shell commands, stays refused.
+
+The microphone can be made up to 36 dB louder for Freefall alone, with a test
+that shows the level; the system's own volume is not touched.
+
+It learns (`serve --memory`, a switch in the window): the model writes down
+lasting facts about the user and this computer, and gets them and the last
+requests back with every task, in `~/.freefall/memory.json`. The window lists
+them; `freefall memory` does the same in a terminal (`forget TEXT`, `clear`).
+
+Apps are started with `open "Name"` rather than through the app menu, and the
+next screenshot waits until the window is there and has come to rest (6 s at
+most). In the app menu, typing waits for it to open and Return for its search.
+
 Checked on KDE Plasma 6 (Wayland, 125 % scaling): pointer, scroll, drag and
 typing land where they should, takeover, stop keys, hands-free talk with a
 local speech model. Not checked on GNOME.

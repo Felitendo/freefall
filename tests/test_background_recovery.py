@@ -49,6 +49,7 @@ async def refuse(ws, c, error):
 
 def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkeypatch):
     seen = []
+    monkeypatch.setattr("freefall.brain.loop.APP_STARTS_S", 0.2)  # the test's screen never changes
     planner(monkeypatch, [["press cmd+l"], ['open "Safari"', 'done "opened Safari"']], seen)
 
     async def run():
@@ -133,8 +134,11 @@ def test_recoverable_table_and_prompts():
     assert "cmd+space opens Spotlight" in system_prompt(platform="macos")
     app = system_prompt(platform="macos", app_client=True)
     assert "Spotlight (cmd+space)" in app and "cmd+tab switches apps" not in app
-    for platform in ("windows", "linux"):
-        assert system_prompt(platform=platform, app_client=True) == system_prompt(platform=platform)
+    assert system_prompt(platform="windows", app_client=True) == system_prompt(platform="windows")
+    linux = system_prompt(platform="linux", app_client=True)
+    assert 'write open "Name"' in linux and "Press win (the Super key) to open" not in linux
+    # In background mode the Linux client stays in one app and opens none.
+    assert system_prompt(platform="linux", app_client=True, background=True) == system_prompt(platform="linux")
     assert system_prompt(platform="macos", app_client=True, guide=True) == system_prompt(platform="macos", guide=True)
 
 
