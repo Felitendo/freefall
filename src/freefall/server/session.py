@@ -160,8 +160,9 @@ MAX_TALK_S = 120
 
 
 class Session:
-    def __init__(self, cfg, ws=None):
+    def __init__(self, cfg, ws=None, conversation=None):
         self.ws = ws
+        self.conversation = conversation  # hands-free talk; outlives this session (conversation.py)
         self.local = ws is None
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
@@ -194,7 +195,8 @@ class Session:
         self.fresh_after = None
         self.capture = None
         self.transcription = None
-        self.question = False  # the last task ended with one, so "yes" is an answer
+        # The last task ended with one, so "yes" is an answer.
+        self.question = conversation is not None and conversation.asking()
         self.learned = Memory.in_data_dir(cfg.data_dir) if getattr(cfg, "memory", False) and ws is not None else None
         self.utterances = deque(maxlen=4)  # hands-free: said while one is being transcribed
         self.display = 0
@@ -586,6 +588,8 @@ class Session:
                 self.memory = text.strip()
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
+                    if self.conversation:
+                        self.conversation.clear()
             case "answer.insert":
                 await self.insert_answer(d.get("text"))
             case "draw.event":
@@ -737,9 +741,14 @@ class Session:
             b.private_hints.append(hint)  # in the prompt, never in the run log
         if planning and self.learned:
             b.memory = self.learned
-            hint = self.learned.hint(skip={clean_fact(q) for q, _, _ in self.history})
+            hint = self.learned.hint(skip={clean_fact(q) for q in self.earlier_requests()})
             b.hints.append(hint)
             b.private_hints.append(hint)
+        if self.conversation:
+            if planning and (hint := self.conversation.hint()):
+                b.hints.append(hint)
+                b.private_hints.append(hint)
+            return b
         if planning and not guide and (earlier := self.history):
             hint = history_hint(earlier)
             b.hints.append(hint)
@@ -750,6 +759,10 @@ class Session:
                 + "\n".join(f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:])
             )
         return b
+
+    def earlier_requests(self):
+        """Requests the planner sees next to their results, so the memory need not list them."""
+        return [q for q, _, _ in self.history] + (self.conversation.requests() if self.conversation else [])
 
     @property
     def keeps_history(self):
@@ -822,7 +835,8 @@ class Session:
         self.stopped.discard(t.id)
         self.current = t.id
         self.question = False
-        self.job = asyncio.create_task(self.plan(b, t))
+        turn = self.conversation.begin(t.title, self.mode, user, b) if self.conversation else None
+        self.job = asyncio.create_task(self.plan(b, t, turn))
         return self.describe(t)
 
     async def fresh(self):
@@ -831,7 +845,14 @@ class Session:
                 raise ValueError("waiting for a fresh frame")
             self.fresh_after = None
 
-    async def plan(self, b, t):
+    async def plan(self, b, t, turn=None):
+        try:
+            await self._plan(b, t, turn)
+        finally:
+            if turn:
+                turn.close()  # how it ended is known already, or it was cut off
+
+    async def _plan(self, b, t, turn):
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -842,6 +863,9 @@ class Session:
                     result = await b.run(t.title)
                 finally:
                     self.planning = None
+            if turn:
+                ok = result.status in ("done", "asked")
+                turn.close("" if ok else f"not finished: {result.status}", answer=result.summary or "")
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -871,8 +895,12 @@ class Session:
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
+            if turn:
+                turn.end = "not finished: it took too long"
             await self.emit("error", code="timeout", message=message)
         except Exception as exc:
+            if turn:
+                turn.end = "not finished: it failed"
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
         self.current = None
@@ -927,8 +955,17 @@ class Session:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 b = self.brain(decider=decider, model=NoModel())
+                turn = (
+                    self.conversation.begin(t.title, self.mode, t.id in self.user_tasks, b)
+                    if self.conversation
+                    else None
+                )
                 await self.publish_tasks()
-                await b.raw(lines)
+                try:
+                    await b.raw(lines)
+                finally:
+                    if turn:
+                        turn.close("" if not asyncio.current_task().cancelling() else None)
             failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if failed or len(b.timings) < len(lines):

@@ -20,6 +20,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..conversation import Conversation
 from .dispatch import DryRunOnly
 from .session import Session
 
@@ -45,12 +46,14 @@ class Hub:
     def __init__(self, cfg):
         self.cfg = cfg
         self.sessions = set()
+        # Hands-free talk goes on from one session to the next.
+        self.conversation = Conversation() if cfg.conversation else None
 
     async def websocket(self, ws):
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
-        s = Session(self.cfg, ws)
+        s = Session(self.cfg, ws, self.conversation)
         try:
             raw = await asyncio.wait_for(ws.recv(), 10)
             if not isinstance(raw, str):

@@ -503,7 +503,13 @@ impl Ui {
     }
 
     pub fn forget_all(&mut self) {
-        self.background(|| brain::memory(&["clear"]), |s, m| s.memory = m.or(s.memory.take()));
+        self.background(
+            || brain::memory(&["clear"]),
+            |s, m| {
+                s.memory = m.or(s.memory.take());
+                s.restart_brain(); // it still knows the conversation
+            },
+        );
     }
 
     pub fn toggle_takeover(&mut self) {

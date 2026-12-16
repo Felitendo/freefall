@@ -79,6 +79,12 @@ lasting facts about the user and this computer, and gets them and the last
 requests back with every task, in `~/.freefall/memory.json`. The window lists
 them; `freefall memory` does the same in a terminal (`forget TEXT`, `clear`).
 
+Follow-ups like "no, Ben" or "and the other one" work because the model gets
+the last twelve exchanges of the past half hour: what was said, what it did and
+what it answered, also for a request that was cut off. They are kept by the
+brain, not the session, so a pause does not end the conversation, and they are
+never written to disk.
+
 Apps are started with `open "Name"` rather than through the app menu, and the
 next screenshot waits until the window is there and has come to rest (6 s at
 most). In the app menu, typing waits for it to open and Return for its search.

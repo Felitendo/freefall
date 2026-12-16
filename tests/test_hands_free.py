@@ -117,7 +117,7 @@ def test_the_next_request_takes_the_place_of_the_running_one(talk):
             async with asyncio.timeout(3):
                 while len(asked) < 2:
                     await asyncio.sleep(0.01)
-            assert "result: not finished; the user said the next request while it ran" in asked[1]
+            assert "User: write to Anna" in asked[1] and "(not finished: the user spoke again" in asked[1]
 
     asyncio.run(run())
 
