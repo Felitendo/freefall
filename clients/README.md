@@ -61,7 +61,10 @@ so. Each sentence goes to the brain when the speaker pauses for 0.9 s; what is
 said while a task runs takes its place, and "stop" ends it. Only loudness is
 looked at before that, so a video playing on the speakers is heard too. The
 stop keys end the running task first, and with nothing running the
-conversation. The window starts its brain with `--conversation`, and with
+conversation. With push to talk instead (a setting), the microphone is open
+while the keys are down and everything said is one request; in "Whole desktop"
+pressing them ends the running task, because held keys would turn its typing
+into shortcuts. The window starts its brain with `--conversation`, and with
 `--allow-enter`: Return never asks, clicks on Send or Delete still do.
 
 "Full access" is "Whole desktop" without any question, also before sending,

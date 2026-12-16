@@ -33,6 +33,8 @@ pub struct Hud {
     pub level: Meter,
     /// The microphone is open, whatever else the bar shows.
     pub talking: bool,
+    /// Push to talk: it goes out when the keys go up.
+    pub hold: bool,
     pub app: Option<AppHandle<Ui>>,
 }
 
@@ -130,7 +132,14 @@ pub fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
     let inside = match &h.look {
         Look::Listening => row()
             .child(h.level.view(p))
-            .child(copy(t("Listening"), Some(t("Say what Freefall should do"))))
+            .child(copy(
+                t("Listening"),
+                Some(if h.hold {
+                    t("Say it, then let go")
+                } else {
+                    t("Say what Freefall should do")
+                }),
+            ))
             .child(stop()),
         Look::Busy { title, detail } => row()
             .child(Spinner::new().size(16.0).build(p.k).key("spinner"))

@@ -56,7 +56,29 @@ pub const STRINGS: &[(&str, &str)] = &[
         "Drück irgendwo {} und rede einfach los, oder tippe unten.",
     ),
     ("Stop listening", "Nicht mehr zuhören"),
-    ("Talk to Freefall (on and off)", "Mit Freefall sprechen (an und aus)"),
+    ("Send what you said", "Gesagtes abschicken"),
+    ("Nothing was sent", "Nichts abgeschickt"),
+    ("Say it, then let go", "Sprich und lass dann los"),
+    (
+        "Say it, then let go or click the microphone",
+        "Sprich, dann loslassen oder aufs Mikrofon klicken",
+    ),
+    (
+        "Hold {} anywhere while you talk, or type below.",
+        "Halte irgendwo {} gedrückt, während du sprichst, oder tippe unten.",
+    ),
+    (
+        "Type below, or click the microphone, talk, and click it again.",
+        "Tippe unten, oder klick aufs Mikrofon, sprich und klick noch mal.",
+    ),
+    ("When Freefall listens", "Wann Freefall zuhört"),
+    ("All the time", "Dauerhaft"),
+    ("Push to talk", "Push-to-Talk"),
+    (
+        "Hold the keys while you talk. When you let go, it goes out.",
+        "Halte die Tasten gedrückt, während du sprichst. Beim Loslassen geht es raus.",
+    ),
+    ("Talk to Freefall", "Mit Freefall sprechen"),
     (
         "Type below, or click the microphone and just talk.",
         "Tippe unten, oder klick aufs Mikrofon und rede einfach los.",

@@ -128,6 +128,10 @@ const SCENES: &[Scene] = &[
         s.talking = true;
         s.level.set(0.7);
     }),
+    ("push-to-talk", |s| {
+        s.pane = Pane::Voice;
+        s.cfg.hold_to_talk = true;
+    }),
     ("error", |s| {
         s.error = Some("The brain did not start: no such model".into())
     }),
@@ -212,6 +216,7 @@ fn hud_picture(look: &str, args: Vec<String>) {
         look: hud::Look::Listening,
         level: hud::Meter::default(),
         talking: true,
+        hold: false,
         app: None,
     };
     let spec = AppSpec::<hud::Hud> {
@@ -228,6 +233,7 @@ fn hud_picture(look: &str, args: Vec<String>) {
                 look,
                 level,
                 talking: true,
+                hold: false,
                 app: None,
             }
         })
@@ -274,6 +280,7 @@ fn main() {
         look: hud::Look::Listening,
         level: meter.clone(),
         talking: false,
+        hold: false,
         app: Some(handle.clone()),
     };
     let bar = app.overlay(hud::spec(), state);

@@ -330,6 +330,8 @@ fn app_row(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
 
 fn welcome(ui: &Ui, p: Paint) -> El {
     let talk = match &ui.keys.talk {
+        Some(k) if ui.cfg.hold_to_talk => tf("Hold {} anywhere while you talk, or type below.", k),
+        None if ui.cfg.hold_to_talk => t("Type below, or click the microphone, talk, and click it again.").to_string(),
         Some(k) => tf("Press {} anywhere and just talk, or type below.", k),
         None => t("Type below, or click the microphone and just talk.").to_string(),
     };
@@ -530,7 +532,9 @@ fn composer(ui: &Ui, p: Paint) -> El {
     let talking = ui.talking;
     let field = col().key("field").grow(1.0).child(
         TextInput::new(&ui.ask)
-            .placeholder(if talking {
+            .placeholder(if talking && ui.cfg.hold_to_talk {
+                t("Say it, then let go or click the microphone")
+            } else if talking {
                 t("Freefall listens. Just talk, or type")
             } else {
                 t("Type a task")
@@ -544,7 +548,11 @@ fn composer(ui: &Ui, p: Paint) -> El {
             .key("ask"),
     );
     let mic = IconButton::new(if talking { &icons::MIC_OFF } else { &icons::MIC })
-        .label(if talking { t("Stop listening") } else { t("Talk") })
+        .label(match (talking, ui.cfg.hold_to_talk) {
+            (true, true) => t("Send what you said"),
+            (true, false) => t("Stop listening"),
+            (false, _) => t("Talk"),
+        })
         .control_size(rune_kit::ControlSize::Large)
         .on_press(|s: &mut Ui| s.toggle_talk())
         .build(p.k)
@@ -810,6 +818,12 @@ fn voice(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
         Some(t("What you speak. Freefall answers in it too.")),
         language,
     ));
+    let hold = ui.cfg.hold_to_talk;
+    let how = SegmentedControl::new(&[t("All the time"), t("Push to talk")], Some(hold as usize))
+        .label(t("When Freefall listens"))
+        .on_pick(|s: &mut Ui, i, _| s.choose_talk(i == 1))
+        .build(p.k)
+        .key("how");
     page("voice")
         .child(section(p, "mic", t("Microphone"), microphone(ui, p)))
         .child(section(p, "model", t("Speech to text"), rows))
@@ -818,11 +832,16 @@ fn voice(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
             "talk",
             t("Talking"),
             vec![
+                setting_row(p, "how", t("When Freefall listens"), None, how),
                 shortcut(
                     p,
                     "talk-keys",
                     t("Talk"),
-                    t("Press once and Freefall listens all the time, also while it works. Press again to end it."),
+                    if hold {
+                        t("Hold the keys while you talk. When you let go, it goes out.")
+                    } else {
+                        t("Press once and Freefall listens all the time, also while it works. Press again to end it.")
+                    },
                     &ui.keys.talk,
                 ),
                 shortcuts_note(p),

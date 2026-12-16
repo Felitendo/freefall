@@ -22,7 +22,7 @@ use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 
 use crate::mic::{self, Mic};
-use crate::vad::{Heard, Vad};
+use crate::vad::{self, Heard, Vad};
 use crate::{CLIENT_NAME, Real, monitor, require_monitor};
 
 /// What the next request runs with.
@@ -49,6 +49,11 @@ pub enum Cmd {
     Ask(String),
     /// Hands-free talk on or off.
     Talk(bool),
+    /// Push to talk: the microphone is open until `LetGo`, and all of it is
+    /// one request. `Talk(false)` throws it away.
+    Hold,
+    /// The keys went up at this time.
+    LetGo(Instant),
     /// The microphone only for the window's meter: nothing leaves this thread.
     TestMic(bool),
     /// How many times louder than it comes in.
@@ -147,7 +152,7 @@ impl Engine {
 
     pub fn send(&self, cmd: Cmd) {
         // A new request is the user's word that a stop is over.
-        if matches!(cmd, Cmd::Ask(_) | Cmd::Talk(true)) {
+        if matches!(cmd, Cmd::Ask(_) | Cmd::Talk(true) | Cmd::Hold) {
             self.stop.store(false, SeqCst);
         }
         let _ = self.tx.send(cmd);
@@ -182,8 +187,60 @@ struct Talk {
     vad: Vad,
     /// False for a test of the microphone.
     sending: bool,
+    /// Push to talk; none while the pauses decide what a sentence is.
+    held: Option<Held>,
     /// The last one the window got.
     level: f32,
+}
+
+impl Talk {
+    /// Forget what is being said; the microphone stays open.
+    fn forget(&mut self) {
+        self.vad.drop_utterance();
+        if let Some(h) = self.held.as_mut() {
+            *h = Held::new(h.until);
+        }
+    }
+}
+
+/// People let go of the keys while the last sound is still on its way.
+const TAIL: Duration = Duration::from_millis(250);
+/// Keys held for less are a slip.
+const TAP_S: f32 = 0.3;
+
+/// What was said since the talk keys went down.
+struct Held {
+    pcm: Vec<u8>,
+    since: Instant,
+    /// Where it ends, once the keys are up.
+    until: Option<Instant>,
+}
+
+impl Held {
+    fn new(until: Option<Instant>) -> Held {
+        Held {
+            pcm: Vec::new(),
+            since: Instant::now(),
+            until,
+        }
+    }
+
+    fn over(&self) -> bool {
+        self.until.is_some_and(|t| Instant::now() >= t) || mic::seconds(self.pcm.len()) >= vad::MAX_S
+    }
+
+    /// The recording without what came in after the keys went up, which is
+    /// more than the tail when opening the session took a while.
+    fn recording(mut self) -> Option<Vec<u8>> {
+        if let Some(until) = self.until {
+            let held = until.saturating_duration_since(self.since);
+            if held < TAIL + Duration::from_secs_f32(TAP_S) {
+                return None;
+            }
+            self.pcm.truncate((held.as_secs_f64() * mic::RATE as f64) as usize * 2);
+        }
+        (mic::seconds(self.pcm.len()) >= TAP_S).then_some(self.pcm)
+    }
 }
 
 struct Worker {
@@ -250,8 +307,14 @@ impl Worker {
                 self.report(sent);
             }
             Cmd::Talk(on) => self.talk(on),
+            Cmd::Hold => self.hold(),
+            Cmd::LetGo(at) => {
+                if let Some(h) = self.talk.as_mut().and_then(|t| t.held.as_mut()) {
+                    h.until = Some(at + TAIL);
+                }
+            }
             Cmd::TestMic(true) if self.talk.is_none() => {
-                let opened = self.open_mic(false);
+                let opened = self.open_mic(false, None);
                 self.report(opened);
             }
             Cmd::TestMic(false) if !self.talking() => self.hang_up(),
@@ -297,7 +360,7 @@ impl Worker {
         } else if !self.talking() {
             self.talk = None; // a test of the microphone
             // First the microphone: what is said while the session opens waits there.
-            let opened = self.open_mic(true).and_then(|_| self.connected().map(|_| ()));
+            let opened = self.open_mic(true, None).and_then(|_| self.connected().map(|_| ()));
             if opened.is_err() {
                 self.hang_up();
             }
@@ -305,11 +368,63 @@ impl Worker {
         }
     }
 
-    fn open_mic(&mut self, sending: bool) -> Result<(), String> {
+    /// Push to talk: everything until the keys go up is one request.
+    fn hold(&mut self) {
+        self.send_held(); // the keys came down again within the tail
+        self.talk = None;
+        // Held keys would turn what the agent types into shortcuts, and the
+        // new request takes the place of the running one anyway.
+        let ended = match self.live.as_mut() {
+            Some(l) if l.busy() && l.settings.mode == Mode::Drive => {
+                l.active.clear();
+                l.asked = None;
+                monitor::stop_events(0.0)
+                    .into_iter()
+                    .try_for_each(|e| l.client.on_user_event(e).map(|_| ()))
+            }
+            _ => Ok(()),
+        };
+        // An open session resumes only with the request itself.
+        let opened = ended
+            .and_then(|_| self.open_mic(true, Some(Held::new(None))))
+            .and_then(|_| match self.live {
+                Some(_) if !self.outdated() => Ok(()),
+                _ => self.connected().map(|_| ()),
+            });
+        if opened.is_err() {
+            self.hang_up();
+        }
+        self.report(opened);
+    }
+
+    /// Send what push to talk recorded, and close the microphone.
+    fn send_held(&mut self) {
+        let Some(h) = self.talk.take_if(|t| t.held.is_some()).and_then(|t| t.held) else {
+            return;
+        };
+        if h.until.is_none() {
+            self.emit(Event::Recording(false)); // too long; the window does not know yet
+        }
+        match h.recording() {
+            Some(pcm) => self.say(&pcm),
+            None => self.emit(Event::Unheard),
+        }
+    }
+
+    fn say(&mut self, pcm: &[u8]) {
+        let sent = self.send_speech(pcm);
+        if sent.is_ok() {
+            self.emit(Event::Heard);
+        }
+        self.report(sent);
+    }
+
+    fn open_mic(&mut self, sending: bool, held: Option<Held>) -> Result<(), String> {
         self.talk = Some(Talk {
             mic: Mic::start()?,
             vad: Vad::default(),
             sending,
+            held,
             level: 0.0,
         });
         self.emit(Event::Recording(true));
@@ -331,7 +446,7 @@ impl Worker {
         let Some(t) = self.talk.as_mut() else { return };
         // With a session open, the stop reaches it and `turn` in one go.
         if self.live.is_none() && self.stop.swap(false, SeqCst) {
-            t.vad.drop_utterance();
+            t.forget();
         }
         let mut said = Vec::new();
         let mut level = None;
@@ -340,7 +455,9 @@ impl Worker {
                 Ok(mut chunk) => {
                     mic::amplify(&mut chunk, self.gain);
                     level = Some(mic::level(&chunk));
-                    if t.sending
+                    if let Some(h) = t.held.as_mut() {
+                        h.pcm.extend_from_slice(&chunk);
+                    } else if t.sending
                         && let Some(Heard::End(pcm)) = t.vad.feed(&chunk)
                     {
                         said.push(pcm);
@@ -349,19 +466,18 @@ impl Worker {
                 Err(e) => break e == TryRecvError::Disconnected,
             }
         };
+        let over = t.held.as_ref().is_some_and(Held::over);
         let level = level.filter(|l| (l - t.level).abs() > 0.02);
         if let Some(l) = level {
             t.level = l;
             self.emit(Event::Level(l));
         }
         for pcm in said {
-            let sent = self.send_speech(&pcm);
-            if sent.is_ok() {
-                self.emit(Event::Heard);
-            }
-            self.report(sent);
+            self.say(&pcm);
         }
-        if gone {
+        if over {
+            self.send_held();
+        } else if gone {
             self.hang_up();
             self.emit(Event::Error("the microphone went away".into()));
         }
@@ -489,7 +605,7 @@ impl Worker {
             l.active.clear();
             l.asked = None;
             if let Some(t) = self.talk.as_mut() {
-                t.vad.drop_utterance();
+                t.forget();
             }
         }
         let took_over = l.client.takeovers > takeovers;
@@ -556,4 +672,38 @@ fn translate(l: &mut Live, e: BrainEvent) -> Option<Event> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(recorded_s: f32, keys_s: Option<f32>) -> Option<f32> {
+        let mut h = Held::new(None);
+        h.until = keys_s.map(|s| h.since + Duration::from_secs_f32(s) + TAIL);
+        h.pcm = vec![0; (recorded_s * mic::RATE as f32) as usize * 2];
+        h.recording().map(|pcm| mic::seconds(pcm.len()))
+    }
+
+    #[test]
+    fn a_held_request_ends_where_the_keys_went_up() {
+        assert_eq!(held(2.0, Some(2.0)), Some(2.0), "never longer than it is");
+        let cut = held(9.0, Some(2.0)).unwrap();
+        assert!((cut - 2.25).abs() < 0.01, "{cut}");
+        assert_eq!(held(5.0, Some(0.1)), None, "a slip");
+        assert_eq!(held(0.1, Some(2.0)), None, "the microphone gave nothing");
+        assert_eq!(held(vad::MAX_S, None), Some(vad::MAX_S));
+    }
+
+    #[test]
+    fn a_stop_forgets_what_was_said_and_keeps_recording() {
+        let mut h = Held::new(None);
+        assert!(!h.over());
+        h.pcm = vec![0; (vad::MAX_S * mic::RATE as f32) as usize * 2];
+        assert!(h.over(), "keys that never come up");
+        h = Held::new(h.until);
+        assert!(!h.over() && h.pcm.is_empty());
+        h.until = Some(Instant::now());
+        assert!(h.over());
+    }
 }

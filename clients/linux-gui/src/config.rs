@@ -110,6 +110,9 @@ pub struct Config {
     pub speech: String,
     /// ISO 639-1, "" to detect it.
     pub language: String,
+    /// Push to talk: listen while the talk keys are down. Otherwise they
+    /// switch listening on and off.
+    pub hold_to_talk: bool,
     /// Moving the mouse or typing interrupts a running task.
     pub takeover: bool,
     /// Learn: keep facts about the user for later tasks.
@@ -128,6 +131,7 @@ impl Default for Config {
             full_access: false,
             speech: SPEECH[0].0.into(),
             language: crate::i18n::locale_language(),
+            hold_to_talk: false,
             takeover: true,
             learn: true,
             mic_boost: 0.0,

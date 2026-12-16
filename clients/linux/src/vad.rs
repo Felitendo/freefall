@@ -22,7 +22,7 @@ const PAUSE_S: f32 = 0.9;
 /// Less loud sound than this is a knock. "Stop!" has only 0.28 s of it.
 const MIN_LOUD_S: f32 = 0.15;
 /// The brain takes two minutes at most.
-const MAX_S: f32 = 100.0;
+pub const MAX_S: f32 = 100.0;
 
 #[derive(Debug, PartialEq)]
 pub enum Heard {

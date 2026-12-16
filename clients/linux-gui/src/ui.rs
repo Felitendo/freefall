@@ -103,7 +103,7 @@ pub struct Ui {
     pub active: BTreeSet<String>,
     pub asked: bool,
     pub connecting: bool,
-    /// Hands-free talk is on: the microphone is open.
+    /// The microphone is open: hands-free talk, or the talk keys are down.
     pub talking: bool,
     /// The microphone is on for the meter in the settings only.
     pub testing: bool,
@@ -604,22 +604,59 @@ impl Ui {
         }
     }
 
-    /// The talk keys went down: hands-free talk goes on or off.
+    /// The talk keys went down: hands-free talk goes on or off, or push to
+    /// talk begins.
     pub fn talk_pressed(&mut self) {
         let held = self.pressed.replace(Instant::now());
+        // Not every desktop says when keys go up. With one that does not,
+        // push to talk ends with the next press.
         if held.is_none_or(|t| t.elapsed() > REPEAT) {
             self.toggle_talk();
         }
     }
 
     pub fn talk_released(&mut self) {
-        self.pressed = None;
+        if self.pressed.take().is_some() && self.cfg.hold_to_talk && self.talking {
+            self.let_go();
+        }
     }
 
-    /// Freefall listens until the next press, also while it works.
+    pub fn choose_talk(&mut self, hold: bool) {
+        if hold != self.cfg.hold_to_talk {
+            if self.talking {
+                self.end_talk();
+            }
+            self.cfg.hold_to_talk = hold;
+            self.save();
+        }
+    }
+
+    /// Push to talk is over: what was said goes out.
+    fn let_go(&mut self) {
+        self.set_talking(false);
+        if let Some(h) = &self.host {
+            h.engine.send(Cmd::LetGo(Instant::now()));
+        }
+        if !self.busy() {
+            self.show_hud(Look::Busy {
+                title: t("Understanding").into(),
+                detail: None,
+            });
+        }
+        self.step_aside();
+    }
+
+    /// Hands-free, Freefall listens until the next press, also while it
+    /// works. The microphone button uses this for push to talk, too: one
+    /// click to start, one to send.
     pub fn toggle_talk(&mut self) {
+        let hold = self.cfg.hold_to_talk;
         if self.talking {
-            self.end_talk();
+            if hold {
+                self.let_go();
+            } else {
+                self.end_talk();
+            }
             return;
         }
         if !self.speech_usable() {
@@ -634,14 +671,21 @@ impl Ui {
             return;
         }
         self.error = None;
+        if hold && self.busy() && self.cfg.effective_mode() == Mode::Drive {
+            // The engine ends the task: its typing and held keys do not mix.
+            self.settle();
+            self.push(Item::Note(t("Stopped").into()));
+        }
         self.set_talking(true);
         if let Some(h) = &self.host {
-            h.engine.send(Cmd::Talk(true));
+            h.engine.send(if hold { Cmd::Hold } else { Cmd::Talk(true) });
         }
-        if !self.busy() {
+        if hold || !self.busy() {
             self.show_hud(Look::Listening);
         }
-        self.step_aside();
+        if !hold {
+            self.step_aside();
+        }
     }
 
     /// The microphone goes off; a running task goes on.
@@ -652,7 +696,11 @@ impl Ui {
         }
         if !self.busy() {
             self.linger(Look::Done {
-                text: t("Freefall no longer listens").into(),
+                text: if self.cfg.hold_to_talk {
+                    t("Nothing was sent").into()
+                } else {
+                    t("Freefall no longer listens").into()
+                },
                 good: true,
             });
         }
@@ -663,7 +711,11 @@ impl Ui {
         self.testing = false;
         self.level.set(0.0);
         if let Some(h) = &self.host {
-            h.hud.update(move |s, _| s.talking = on);
+            let hold = self.cfg.hold_to_talk;
+            h.hud.update(move |s, _| {
+                s.talking = on;
+                s.hold = hold;
+            });
         }
     }
 
@@ -1083,6 +1135,37 @@ mod tests {
         s.speech.clear();
         s.talk_pressed();
         assert!(!s.talking && s.pane == Pane::Voice);
+    }
+
+    #[test]
+    fn push_to_talk_listens_only_while_the_keys_are_down() {
+        let mut s = ui();
+        s.talk_pressed();
+        s.talk_released();
+        s.choose_talk(true);
+        assert!(!s.talking, "a change ends the conversation");
+        s.talk_pressed();
+        s.talk_pressed(); // the desktop repeats held keys
+        assert!(s.talking);
+        s.talk_released();
+        assert!(!s.talking);
+        s.talk_released();
+        assert!(!s.talking);
+        s.event(Event::Heard);
+        s.event(task("1", "active", "open the mail"));
+        s.cfg.provider = "Claude".into();
+        s.cfg.mode = Mode::Drive;
+        s.cfg.drive_consent = true;
+        s.talk_pressed();
+        assert!(s.talking && !s.busy(), "held keys and its typing do not mix");
+        s.stop();
+        assert!(!s.talking, "nothing goes out");
+        s.talk_released();
+        // The microphone button: one click to start, one to send.
+        s.toggle_talk();
+        assert!(s.talking);
+        s.toggle_talk();
+        assert!(!s.talking);
     }
 
     #[test]
