@@ -281,8 +281,12 @@ impl Ui {
 
     // ------------------------------------------------------------ settings
 
+    /// Only the running app: a test or a picture must never replace the
+    /// user's own settings.
     fn save(&mut self) {
-        if let Err(e) = self.cfg.save() {
+        if self.host.is_some()
+            && let Err(e) = self.cfg.save()
+        {
             self.error = Some(e);
         }
     }
