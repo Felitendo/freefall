@@ -25,6 +25,8 @@ pub enum Look {
     Done {
         text: String,
         good: bool,
+        /// The closing line under an explanation.
+        under: Option<String>,
     },
 }
 
@@ -38,7 +40,7 @@ pub struct Hud {
     pub app: Option<AppHandle<Ui>>,
 }
 
-const SIZE: (f32, f32) = (480.0, 190.0);
+pub const SIZE: (f32, f32) = (480.0, 380.0);
 
 pub fn spec() -> rune::ConfiguredOverlay<Hud> {
     OverlaySpec {
@@ -99,6 +101,8 @@ fn press(h: &mut Hud, f: fn(&mut Ui)) {
 pub fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
     let p = Paint::new(true, cx.env().scale);
     let c = &p.k.c;
+    // A sentence to read is no headline.
+    let long = |s: &str| s.chars().count() > 60 || s.contains('\n');
     let copy = |title: &str, detail: Option<&str>| {
         col()
             .key("copy")
@@ -107,10 +111,10 @@ pub fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
             .child(
                 text(title)
                     .key("title")
-                    .font(p.k.ty.ui_medium)
+                    .font(if long(title) { p.k.ty.ui } else { p.k.ty.ui_medium })
                     .color(p.text())
                     .wrap()
-                    .max_lines(4),
+                    .max_lines(14),
             )
             .children(detail.map(|d| {
                 text(d)
@@ -146,27 +150,38 @@ pub fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
             .child(copy(title, detail.as_deref()))
             .children(h.talking.then(|| h.level.view(p)))
             .child(stop()),
-        Look::Done { text, good } => {
+        Look::Done { text, good, under } => {
             let (glyph, tint) = if *good {
                 (&icons::CHECK, c.success.fg)
             } else {
                 (&icons::WARNING, c.warning.fg)
             };
-            row()
-                .child(icon(glyph, 16.0).key("glyph").color(tint).a11y_hidden())
-                .child(copy(text, None))
-                .children(h.talking.then(|| h.level.view(p)))
-                .child(
-                    Button::new(t("Open"))
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|h: &mut Hud| {
-                            if let Some(app) = &h.app {
-                                app.open();
-                            }
-                        })
-                        .build(p.k)
-                        .key("open"),
-                )
+            let sign = icon(glyph, 16.0).key("glyph").color(tint).a11y_hidden();
+            let copy = copy(text, under.as_deref());
+            let meter = h.talking.then(|| h.level.view(p));
+            let open = Button::new(t("Open"))
+                .variant(ButtonVariant::Ghost)
+                .on_press(|h: &mut Hud| {
+                    if let Some(app) = &h.app {
+                        app.open();
+                    }
+                })
+                .build(p.k)
+                .key("open");
+            let dismiss = IconButton::new(&icons::CROSS)
+                .variant(IconButtonVariant::Ghost)
+                .label(t("Dismiss"))
+                .on_press(|h: &mut Hud| press(h, Ui::dismiss))
+                .build(p.k)
+                .key("dismiss");
+            if long(text) {
+                // The whole width for the text, the rest under it.
+                let space = el().key("space").grow(1.0);
+                let foot = row().key("foot").gap(12.0).center_y().child(sign).children(meter);
+                col().child(copy).child(foot.child(space).child(open).child(dismiss))
+            } else {
+                row().child(sign).child(copy).children(meter).child(open).child(dismiss)
+            }
         }
         Look::Ask { summary, seconds } => col()
             .child(copy(t("May Freefall do this?"), Some(summary)))
@@ -211,11 +226,12 @@ pub fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
         .radius(16.0)
         .fill(c.bg_base)
         .border(p.hair, c.border_strong);
-    let pill = if matches!(h.look, Look::Ask { .. }) {
-        pill
-    } else {
-        pill.center_y()
+    let stacked = match &h.look {
+        Look::Ask { .. } => true,
+        Look::Done { text, .. } => long(text),
+        _ => false,
     };
+    let pill = if stacked { pill } else { pill.center_y() };
     row()
         .key("hud")
         .w_full()

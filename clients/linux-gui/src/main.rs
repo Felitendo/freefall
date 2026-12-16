@@ -209,6 +209,12 @@ fn hud_picture(look: &str, args: Vec<String>) {
         "done" => hud::Look::Done {
             text: "The note is saved as Friday.txt in your documents.".into(),
             good: true,
+            under: None,
+        },
+        "explained" => hud::Look::Done {
+            text: "The offer is cheaper in the first year, but the price goes up by a third after that. Over two years you pay about 40 euros more than now. You can also only cancel it once a year, three months ahead, so put the date in your calendar if you take it. The speed is the same in both.".into(),
+            good: true,
+            under: Some("Compared the two offers.".into()),
         },
         _ => hud::Look::Listening,
     };
@@ -222,7 +228,7 @@ fn hud_picture(look: &str, args: Vec<String>) {
     let spec = AppSpec::<hud::Hud> {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
-        ..AppSpec::new("Freefall", (480.0, 190.0), init, hud::view)
+        ..AppSpec::new("Freefall", hud::SIZE, init, hud::view)
     };
     App::new(spec)
         .args(args)

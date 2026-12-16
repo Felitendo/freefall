@@ -77,6 +77,12 @@ impl Question {
 const REPEAT: Duration = Duration::from_secs(1);
 /// How long the status bar shows a finished task.
 const LINGER: Duration = Duration::from_secs(7);
+const LINGER_MAX: Duration = Duration::from_secs(45);
+
+/// Time to notice a text and read it without hurry.
+fn reading_time(text: &str) -> Duration {
+    Duration::from_secs_f32(2.5 + text.chars().count() as f32 / 13.0).min(LINGER_MAX)
+}
 const KEEP_ITEMS: usize = 300;
 
 /// The running app around the state: none in pictures and tests.
@@ -137,6 +143,10 @@ pub struct Ui {
     pub images: Option<rune::ImageCache>,
     /// Counts what the status bar showed, so an old timer hides nothing new.
     shown: u64,
+    /// What it said for this request, and until when the user reads it.
+    said: Vec<(String, Instant)>,
+    /// The ending in the status bar, and until when it stays.
+    ending: Option<(Look, Instant)>,
 }
 
 /// Providers whose key is in the password store or the environment.
@@ -185,6 +195,8 @@ impl Ui {
             logo: None,
             images: None,
             shown: 0,
+            said: Vec::new(),
+            ending: None,
         }
     }
 
@@ -694,7 +706,8 @@ impl Ui {
         if let Some(h) = &self.host {
             h.engine.send(Cmd::Talk(false));
         }
-        if !self.busy() {
+        // The meter goes out either way; an answer stays to be read.
+        if !self.busy() && self.unread_ending().is_none() {
             self.linger(Look::Done {
                 text: if self.cfg.hold_to_talk {
                     t("Nothing was sent").into()
@@ -702,6 +715,7 @@ impl Ui {
                     t("Freefall no longer listens").into()
                 },
                 good: true,
+                under: None,
             });
         }
     }
@@ -739,6 +753,7 @@ impl Ui {
             self.linger(Look::Done {
                 text: t("Stopped").into(),
                 good: false,
+                under: None,
             });
         }
     }
@@ -816,7 +831,8 @@ impl Ui {
                 }
             }
             Event::Heard => {
-                if !self.busy() {
+                // It may be only a noise: what the user still reads stays.
+                if !self.busy() && self.unread_ending().is_none() {
                     self.show_hud(Look::Busy {
                         title: t("Understanding").into(),
                         detail: None,
@@ -834,20 +850,19 @@ impl Ui {
             Event::Label(l) => self.label = l,
             Event::Task { id, state, title, note } => self.task(id, &state, title, note),
             Event::Say(text) => {
-                self.show_hud(Look::Busy {
-                    title: t("Working").into(),
-                    detail: Some(text.clone()),
-                });
+                let after = self
+                    .said
+                    .last()
+                    .map_or(Instant::now(), |(_, t)| (*t).max(Instant::now()));
+                self.said.push((text.clone(), after + reading_time(&text)));
+                self.show_working(None);
                 self.push(Item::Said(text));
             }
             // A step still on its way after a stop is refused, not news.
             Event::Step(Step::Start { .. }) if !self.busy() => {}
             Event::Step(Step::Start { line, .. }) => {
                 if let Some(what) = steps::describe(&line) {
-                    self.show_hud(Look::Busy {
-                        title: t("Working").into(),
-                        detail: Some(what.clone()),
-                    });
+                    self.show_working(Some(what.clone()));
                     self.push(Item::Step {
                         what,
                         done: false,
@@ -891,7 +906,11 @@ impl Ui {
                 self.connecting = false;
                 let text = problem(&text);
                 self.push(Item::Problem(text.clone()));
-                self.linger(Look::Done { text, good: false });
+                self.linger(Look::Done {
+                    text,
+                    good: false,
+                    under: None,
+                });
             }
             Event::Stopped => {
                 // Esc twice in some other app, with nothing running, is no news.
@@ -901,6 +920,7 @@ impl Ui {
                     self.linger(Look::Done {
                         text: t("Stopped").into(),
                         good: false,
+                        under: None,
                     });
                 }
             }
@@ -910,6 +930,7 @@ impl Ui {
                 self.linger(Look::Done {
                     text: t("You took over, so Freefall let go.").into(),
                     good: false,
+                    under: None,
                 });
             }
         }
@@ -921,6 +942,8 @@ impl Ui {
             // A spoken request shows up here for the first time.
             let new = self.active.insert(id);
             if new {
+                self.said.clear();
+                self.ending = None;
                 self.show_hud(Look::Busy {
                     title: t("Thinking").into(),
                     detail: Some(title.clone()),
@@ -954,6 +977,7 @@ impl Ui {
         // The answer comes as a note; one word of the brain's own is none,
         // and what it said aloud shows already.
         let answer = note.filter(|n| state == "done" && !["done", "asked", "answered"].contains(&n.as_str()));
+        let mut closing = None;
         if let Some(text) = answer {
             let spoken: Vec<&str> = self.items[after..]
                 .iter()
@@ -963,7 +987,8 @@ impl Ui {
                 })
                 .collect();
             if !spoken.join(" ").contains(&text) {
-                self.push(Item::Said(text));
+                self.push(Item::Said(text.clone()));
+                closing = Some(text);
             }
         }
         let said = self.items[after..].iter().rev().find_map(|i| match i {
@@ -979,9 +1004,16 @@ impl Ui {
         // A stop or a problem already shows why it ended.
         if state == "done" || !trouble {
             let word = if state == "done" { t("Done") } else { t("Stopped") };
+            // The closing line comes right after an explanation. It goes under
+            // it: in its place, nobody could read the explanation.
+            let (text, under) = match self.unread() {
+                Some(unread) => (unread, closing),
+                None => (said.unwrap_or_else(|| word.into()), None),
+            };
             self.linger(Look::Done {
-                text: said.unwrap_or_else(|| word.into()),
+                text,
                 good: state == "done",
+                under,
             });
         }
     }
@@ -1000,21 +1032,66 @@ impl Ui {
         }
     }
 
-    /// Show how it ended, for a while.
+    /// What it said and the user had no time to read yet.
+    fn unread(&self) -> Option<String> {
+        let now = Instant::now();
+        let lines: Vec<&str> = self
+            .said
+            .iter()
+            .filter(|(_, until)| *until > now)
+            .map(|(text, _)| text.as_str())
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    fn unread_ending(&self) -> Option<&(Look, Instant)> {
+        self.ending.as_ref().filter(|(_, until)| *until > Instant::now())
+    }
+
+    /// The step it is at, under what it said last while that is being read.
+    fn show_working(&mut self, step: Option<String>) {
+        self.show_hud(Look::Busy {
+            title: self.unread().unwrap_or_else(|| t("Working").into()),
+            detail: step,
+        });
+    }
+
+    /// Show how it ended, for as long as reading it takes.
     fn linger(&mut self, look: Look) {
+        let wait = match &look {
+            Look::Done { text, under, .. } => {
+                reading_time(&format!("{text}{}", under.as_deref().unwrap_or_default())).max(LINGER)
+            }
+            _ => LINGER,
+        };
+        self.said.clear();
+        self.ending = Some((look.clone(), Instant::now() + wait));
+        self.show_ending(look, wait);
+    }
+
+    fn show_ending(&mut self, look: Look, wait: Duration) {
         self.show_hud(look);
         let mine = self.shown;
-        self.later(LINGER, move |s| {
+        self.later(wait, move |s| {
             if s.shown == mine {
-                s.rest();
+                s.dismiss();
             }
         });
     }
 
+    /// The user has read it, or had the time to.
+    pub fn dismiss(&mut self) {
+        self.ending = None;
+        self.rest();
+    }
+
     /// Nothing to report: the bar goes away, unless the microphone is open.
     /// Then it stays, so nobody forgets that.
+    /// An ending that is still being read comes back first.
     fn rest(&mut self) {
-        if self.talking {
+        if let Some((look, until)) = self.unread_ending().cloned() {
+            self.show_ending(look, until.saturating_duration_since(Instant::now()));
+        } else if self.talking {
             self.show_hud(Look::Listening);
         } else if let Some(h) = &self.host {
             h.hud.hide();
@@ -1120,6 +1197,42 @@ mod tests {
                 Item::You("now close it".into()),
             ]
         );
+    }
+
+    #[test]
+    fn an_explanation_is_not_covered_by_the_closing_line() {
+        let mut s = ui();
+        let long = "The date is set in the last line, because the form takes the first one. ".repeat(3);
+        s.event(task("1", "active", "explain it"));
+        s.event(Event::Say(long.clone()));
+        s.event(task("1", "done", "explain it"));
+        let shown = |s: &Ui| s.unread_ending().cloned();
+        let (look, until) = shown(&s).unwrap();
+        assert_eq!(
+            look,
+            Look::Done {
+                text: long,
+                good: true,
+                under: Some("Here it is, with the answer".into())
+            }
+        );
+        assert!(until > Instant::now() + Duration::from_secs(15), "time to read it");
+        // An open microphone hears noises all the time, and goes off.
+        s.toggle_talk();
+        s.event(Event::Heard);
+        s.event(Event::Unheard);
+        s.toggle_talk();
+        assert_eq!(shown(&s).unwrap().0, look);
+        // The next request is what counts then, and what it said is old.
+        s.event(task("2", "active", "thanks"));
+        assert!(shown(&s).is_none() && s.unread().is_none());
+        // Said long ago: the closing line alone.
+        s.event(Event::Say("Opening it".into()));
+        s.said[0].1 = Instant::now();
+        s.event(task("2", "done", "thanks"));
+        assert!(matches!(shown(&s).unwrap().0, Look::Done { under: None, text, .. } if text.contains("answer")));
+        s.dismiss();
+        assert!(shown(&s).is_none());
     }
 
     #[test]
